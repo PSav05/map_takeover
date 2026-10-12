@@ -1,0 +1,471 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:sqlite3/sqlite3.dart';
+
+class OfflineSearchResult {
+  const OfflineSearchResult({
+    required this.name,
+    required this.detail,
+    required this.location,
+  });
+
+  final String name;
+  final String detail;
+  final LatLng location;
+}
+
+Future<List<OfflineSearchResult>> searchOfflineMap({
+  required String archivePath,
+  required String query,
+  required int maximumZoom,
+  required LatLngBounds visibleBounds,
+  required int visibleZoom,
+  bool essentialOnly = false,
+}) {
+  return Isolate.run(
+    () => _searchOfflineMap(
+      archivePath,
+      query,
+      maximumZoom,
+      visibleBounds,
+      visibleZoom,
+      essentialOnly,
+    ),
+  );
+}
+
+List<OfflineSearchResult> _searchOfflineMap(
+  String archivePath,
+  String query,
+  int maximumZoom,
+  LatLngBounds bounds,
+  int visibleZoom,
+  bool essentialOnly,
+) {
+  final normalizedQuery = query.trim().toLowerCase();
+  if (normalizedQuery.isEmpty) return const [];
+  final queryTokens = normalizedQuery.split(RegExp(r'\s+'));
+
+  final database = sqlite3.open(archivePath, mode: OpenMode.readOnly);
+  try {
+    final detailZoom = visibleZoom >= 11
+        ? math.min(visibleZoom, maximumZoom)
+        : -1;
+    final tileRange = detailZoom < 0
+        ? null
+        : _tileRangeForBounds(bounds, detailZoom);
+    final rows = database.select(
+      'SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles '
+      'WHERE zoom_level <= 10 OR '
+      '(zoom_level = ? AND tile_column BETWEEN ? AND ? '
+      'AND tile_row BETWEEN ? AND ?)',
+      [
+        detailZoom,
+        tileRange?.$1 ?? 0,
+        tileRange?.$2 ?? -1,
+        tileRange?.$3 ?? 0,
+        tileRange?.$4 ?? -1,
+      ],
+    );
+
+    final results = <OfflineSearchResult>[];
+    final seen = <String>{};
+    for (final row in rows) {
+      final raw = row['tile_data'];
+      if (raw is! Uint8List) continue;
+      final tileBytes = _maybeGunzip(raw);
+      final zoom = row['zoom_level'] as int;
+      final x = row['tile_column'] as int;
+      final tmsY = row['tile_row'] as int;
+      final y = (1 << zoom) - 1 - tmsY;
+      final tile = _decodeTile(tileBytes);
+      for (final feature in tile) {
+        if (essentialOnly && !_isEssentialMvtFeature(feature)) continue;
+        final textValues = feature.properties.entries
+            .where((entry) => entry.value is String)
+            .map((entry) => MapEntry(entry.key, (entry.value as String).trim()))
+            .where((entry) => entry.value.isNotEmpty)
+            .toList();
+        if (textValues.isEmpty) continue;
+
+        final combined = textValues.map((entry) => entry.value).join(' ');
+        final normalizedValues = combined.toLowerCase();
+        if (!queryTokens.every(normalizedValues.contains)) continue;
+
+        final houseNumber = _property(feature.properties, const [
+          'housenumber',
+          'house_number',
+          'addr:housenumber',
+        ]);
+        final street = _property(feature.properties, const [
+          'street',
+          'addr:street',
+        ]);
+        final name =
+            _property(feature.properties, const [
+              'name',
+              'name:en',
+              'name:fi',
+              'name:sv',
+            ]) ??
+            (houseNumber == null
+                ? _property(feature.properties, const ['ref']) ??
+                      textValues.first.value
+                : [street, houseNumber].whereType<String>().join(' '));
+        if (name.isEmpty) continue;
+
+        final latitude = _tileYToLatitude(y + feature.y / feature.extent, zoom);
+        final longitude =
+            ((x + feature.x / feature.extent) / (1 << zoom)) * 360 - 180;
+        final location = LatLng(latitude, longitude);
+        final detail = feature.layer.replaceAll('_', ' ');
+        final key =
+            '${name.toLowerCase()}|${latitude.toStringAsFixed(3)}|'
+            '${longitude.toStringAsFixed(3)}';
+        if (!seen.add(key)) continue;
+
+        results.add(
+          OfflineSearchResult(name: name, detail: detail, location: location),
+        );
+      }
+    }
+    results.sort((a, b) {
+      final aName = a.name.toLowerCase();
+      final bName = b.name.toLowerCase();
+      final aRank = aName == normalizedQuery
+          ? 0
+          : aName.startsWith(normalizedQuery)
+          ? 1
+          : 2;
+      final bRank = bName == normalizedQuery
+          ? 0
+          : bName.startsWith(normalizedQuery)
+          ? 1
+          : 2;
+      return aRank.compareTo(bRank);
+    });
+    return results.take(50).toList();
+  } finally {
+    database.close();
+  }
+}
+
+bool _isEssentialMvtFeature(_SearchFeature feature) {
+  final layerName = feature.layer.toLowerCase();
+  if (layerName == 'place' ||
+      layerName == 'transportation_name' ||
+      layerName == 'housenumber') {
+    return true;
+  }
+  if (layerName == 'poi') {
+    final kind =
+        '${feature.properties['class'] ?? ''} '
+                '${feature.properties['subclass'] ?? ''}'
+            .toLowerCase();
+    return const [
+      'monument',
+      'memorial',
+      'attraction',
+      'museum',
+      'viewpoint',
+      'castle',
+      'ruins',
+      'archaeological',
+      'artwork',
+      'statue',
+      'wayside',
+    ].any(kind.contains);
+  }
+  return false;
+}
+
+String? _property(Map<String, Object?> properties, List<String> names) {
+  for (final name in names) {
+    final value = properties[name];
+    if (value is String && value.trim().isNotEmpty) return value.trim();
+  }
+  return null;
+}
+
+(int, int, int, int) _tileRangeForBounds(LatLngBounds bounds, int zoom) {
+  final count = 1 << zoom;
+  final xMin = (_longitudeToTileX(bounds.west, zoom)).clamp(0, count - 1);
+  final xMax = (_longitudeToTileX(bounds.east, zoom)).clamp(0, count - 1);
+  final yMin = (_latitudeToTileY(bounds.north, zoom)).clamp(0, count - 1);
+  final yMax = (_latitudeToTileY(bounds.south, zoom)).clamp(0, count - 1);
+  final tmsMinY = count - 1 - yMax;
+  final tmsMaxY = count - 1 - yMin;
+  return (xMin, xMax, tmsMinY, tmsMaxY);
+}
+
+int _longitudeToTileX(double longitude, int zoom) =>
+    ((longitude + 180) / 360 * (1 << zoom)).floor();
+
+int _latitudeToTileY(double latitude, int zoom) {
+  final clamped = latitude.clamp(-85.05112878, 85.05112878);
+  final radians = clamped * math.pi / 180;
+  final mercatorY = math.log(
+    math.tan(radians) + math.sqrt(math.tan(radians) * math.tan(radians) + 1),
+  );
+  return ((1 - mercatorY / math.pi) / 2 * (1 << zoom)).floor();
+}
+
+double _tileYToLatitude(double y, int zoom) {
+  final n = math.pi * (1 - 2 * y / (1 << zoom));
+  final exp = math.exp(n);
+  final sinh = (exp - 1 / exp) / 2;
+  return math.atan(sinh) * 180 / math.pi;
+}
+
+Uint8List _maybeGunzip(Uint8List data) {
+  if (data.length < 2 || data[0] != 0x1f || data[1] != 0x8b) return data;
+  return Uint8List.fromList(GZipCodec().decode(data));
+}
+
+List<_SearchFeature> _decodeTile(Uint8List bytes) {
+  final reader = _ProtoReader(bytes);
+  final features = <_SearchFeature>[];
+  while (!reader.done) {
+    final tag = reader.varint();
+    if (tag >> 3 == 3 && tag & 7 == 2) {
+      features.addAll(_decodeLayer(reader.bytes()));
+    } else {
+      reader.skip(tag & 7);
+    }
+  }
+  return features;
+}
+
+List<_SearchFeature> _decodeLayer(Uint8List bytes) {
+  final reader = _ProtoReader(bytes);
+  var name = '';
+  var extent = 4096;
+  final keys = <String>[];
+  final values = <Object?>[];
+  final features = <Uint8List>[];
+  while (!reader.done) {
+    final tag = reader.varint();
+    switch (tag) {
+      case 10:
+        name = reader.string();
+      case 18:
+        features.add(reader.bytes());
+      case 26:
+        keys.add(reader.string());
+      case 34:
+        values.add(_decodeValue(reader.bytes()));
+      case 40:
+        extent = reader.varint();
+      default:
+        reader.skip(tag & 7);
+    }
+  }
+  final decodedFeatures = <_SearchFeature>[];
+  for (final feature in features) {
+    final decoded = _decodeFeature(feature, name, extent, keys, values);
+    if (decoded != null) decodedFeatures.add(decoded);
+  }
+  return decodedFeatures;
+}
+
+Object? _decodeValue(Uint8List bytes) {
+  final reader = _ProtoReader(bytes);
+  Object? value;
+  while (!reader.done) {
+    final tag = reader.varint();
+    switch (tag) {
+      case 10:
+        value = reader.string();
+      case 21:
+        value = reader.fixed32Float();
+      case 25:
+        value = reader.fixed64Double();
+      case 32:
+        value = reader.varint();
+      case 40:
+        value = reader.varint();
+      case 48:
+        final encoded = reader.varint();
+        value = (encoded >> 1) ^ -(encoded & 1);
+      case 56:
+        value = reader.varint() != 0;
+      default:
+        reader.skip(tag & 7);
+    }
+  }
+  return value;
+}
+
+_SearchFeature? _decodeFeature(
+  Uint8List bytes,
+  String layer,
+  int extent,
+  List<String> keys,
+  List<Object?> values,
+) {
+  final reader = _ProtoReader(bytes);
+  var tags = <int>[];
+  var geometry = <int>[];
+  while (!reader.done) {
+    final tag = reader.varint();
+    switch (tag) {
+      case 18:
+        tags = reader.packedVarints();
+      case 34:
+        geometry = reader.packedVarints();
+      default:
+        reader.skip(tag & 7);
+    }
+  }
+
+  final properties = <String, Object?>{};
+  for (var i = 0; i + 1 < tags.length; i += 2) {
+    final keyIndex = tags[i];
+    final valueIndex = tags[i + 1];
+    if (keyIndex < keys.length && valueIndex < values.length) {
+      properties[keys[keyIndex]] = values[valueIndex];
+    }
+  }
+  if (!properties.keys.any(
+    (key) => key == 'name' || key.startsWith('name:') || key == 'housenumber',
+  )) {
+    return null;
+  }
+
+  var x = 0;
+  var y = 0;
+  var index = 0;
+  var pointCount = 0;
+  var sumX = 0.0;
+  var sumY = 0.0;
+  while (index < geometry.length) {
+    final command = geometry[index++];
+    final commandId = command & 7;
+    final count = command >> 3;
+    if (commandId != 1 && commandId != 2) continue;
+    for (var i = 0; i < count && index + 1 < geometry.length; i++) {
+      final dx = geometry[index++];
+      final dy = geometry[index++];
+      x += (dx >> 1) ^ -(dx & 1);
+      y += (dy >> 1) ^ -(dy & 1);
+      sumX += x;
+      sumY += y;
+      pointCount++;
+    }
+  }
+  if (pointCount == 0) return null;
+  return _SearchFeature(
+    layer: layer,
+    extent: extent,
+    properties: properties,
+    x: sumX / pointCount,
+    y: sumY / pointCount,
+  );
+}
+
+class _SearchFeature {
+  const _SearchFeature({
+    required this.layer,
+    required this.extent,
+    required this.properties,
+    required this.x,
+    required this.y,
+  });
+
+  final String layer;
+  final int extent;
+  final Map<String, Object?> properties;
+  final double x;
+  final double y;
+}
+
+class _ProtoReader {
+  _ProtoReader(this.data);
+
+  final Uint8List data;
+  int offset = 0;
+  bool get done => offset >= data.length;
+
+  int varint() {
+    var result = 0;
+    var shift = 0;
+    while (offset < data.length && shift < 64) {
+      final byte = data[offset++];
+      result |= (byte & 0x7f) << shift;
+      if (byte < 0x80) return result;
+      shift += 7;
+    }
+    throw const FormatException('Invalid vector tile varint.');
+  }
+
+  Uint8List bytes() {
+    final length = varint();
+    if (length < 0 || offset + length > data.length) {
+      throw const FormatException('Invalid vector tile field length.');
+    }
+    final result = Uint8List.sublistView(data, offset, offset + length);
+    offset += length;
+    return result;
+  }
+
+  String string() => utf8.decode(bytes(), allowMalformed: true);
+
+  List<int> packedVarints() {
+    final packed = _ProtoReader(bytes());
+    final result = <int>[];
+    while (!packed.done) {
+      result.add(packed.varint());
+    }
+    return result;
+  }
+
+  double fixed32Float() {
+    if (offset + 4 > data.length) {
+      throw const FormatException('Invalid vector tile float.');
+    }
+    final value = ByteData.sublistView(
+      data,
+      offset,
+      offset + 4,
+    ).getFloat32(0, Endian.little);
+    offset += 4;
+    return value;
+  }
+
+  double fixed64Double() {
+    if (offset + 8 > data.length) {
+      throw const FormatException('Invalid vector tile double.');
+    }
+    final value = ByteData.sublistView(
+      data,
+      offset,
+      offset + 8,
+    ).getFloat64(0, Endian.little);
+    offset += 8;
+    return value;
+  }
+
+  void skip(int wireType) {
+    switch (wireType) {
+      case 0:
+        varint();
+      case 1:
+        offset += 8;
+      case 2:
+        offset += varint();
+      case 5:
+        offset += 4;
+      default:
+        throw FormatException('Unsupported vector tile wire type: $wireType');
+    }
+    if (offset > data.length) {
+      throw const FormatException('Invalid vector tile field.');
+    }
+  }
+}

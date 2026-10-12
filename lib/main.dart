@@ -4,7 +4,8 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show setEquals;
+import 'package:flutter/foundation.dart'
+    show compute, defaultTargetPlatform, kIsWeb, setEquals, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_map_vector_tiles/flutter_map_vector_tiles.dart'
@@ -15,7 +16,11 @@ import 'package:geolocator/geolocator.dart';
 import 'package:map_takeover/geopackage_data.dart';
 import 'package:map_takeover/mbtiles_filters.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:geo_route_finder/geo_route_finder.dart';
+import 'package:map_takeover/offline_routing.dart';
 import 'package:map_takeover/offline_map_search.dart';
+import 'package:map_takeover/routing_bundle.dart';
+import 'package:mgrs_dart/mgrs_dart.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -96,13 +101,24 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
   static const _lightStyleUri = 'asset://assets/finland-map-style.json';
   static const _darkStyleUri = 'asset://assets/finland-map-dark-style.json';
   static const _activeArchiveFile = 'active-finland-map.txt';
+  static const _legacyRoutingPbfFile = 'active-routing.osm.pbf';
+  static const _routingGraphDirectory = 'offline-routing-graphs';
+  static const _savedMarkersFile = 'saved-map-markers.json';
   static const _overlayPresetsFile = 'map-overlay-presets.json';
   static const _androidMapImportChannel = MethodChannel(
     'map_takeover/android_map_import',
   );
+  static const _locationStatusChannel = MethodChannel(
+    'map_takeover/location_status',
+  );
+  static const _locationStatusEvents = EventChannel(
+    'map_takeover/location_status_events',
+  );
 
   final _mapController = MapController();
   final _scaffoldKey = GlobalKey<ScaffoldState>();
+  StreamSubscription<dynamic>? _locationStatusSubscription;
+  StreamSubscription<Position>? _positionSubscription;
   vector.Style? _style;
   Map<String, Object?>? _styleDocument;
   MbTilesVectorTileProvider? _archive;
@@ -114,6 +130,13 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
   bool _isLoading = true;
   bool _isLocating = false;
   bool _isMapReady = false;
+  bool _useEnhancedLocation = false;
+  bool _showDirectionLine = true;
+  double _directionLineLength = 42;
+  double _directionLineWidth = 2;
+  bool _hasAskedAboutLocation = false;
+  List<_SavedMapMarker> _savedMarkers = const [];
+  late Future<void> _savedMarkersLoad;
   Set<String> _visibleVectorLayers = const {};
   List<MbTilesLayerFilterOption> _vectorLayerFilterOptions = const [];
   List<MbTilesFeatureFilterOption> _featureFilterOptions = const [];
@@ -121,6 +144,10 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
   GeoPackageMapFilter? _geoPackageFilter;
   List<GeoPackageOverlayPreset> _overlayPresets = const [];
   Position? _currentPosition;
+  bool _hasRoutingData = false;
+  String? _routingMessage;
+  _ActiveRoute? _activeRoute;
+  _DeviceLocationStatus? _deviceLocationStatus;
   int _styleRequest = 0;
 
   bool get _isDark => widget.themeMode == ThemeMode.dark;
@@ -128,8 +155,10 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
   @override
   void initState() {
     super.initState();
+    _savedMarkersLoad = _restoreSavedMarkers();
     unawaited(_restoreSavedMap());
     unawaited(_restoreOverlayPresets());
+    unawaited(_restoreRoutingData());
   }
 
   List<GeoPackageOverlayPreset> get _activeOverlayPresets {
@@ -151,6 +180,464 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
   Set<String> _initialFeatureFilters(
     List<MbTilesFeatureFilterOption> options,
   ) => {for (final option in options) option.id};
+
+  List<_SavedMapMarker> get _activeSavedMarkers => _savedMarkers
+      .where((marker) => marker.mapPath == _archivePath)
+      .toList(growable: false);
+
+  Future<void> _restoreSavedMarkers() async {
+    try {
+      final supportDirectory = await getApplicationSupportDirectory();
+      final file = File(p.join(supportDirectory.path, _savedMarkersFile));
+      if (!await file.exists()) return;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! List) {
+        throw const FormatException('Saved map markers are invalid.');
+      }
+      final markers = decoded
+          .map(_SavedMapMarker.fromJson)
+          .toList(growable: false);
+      if (mounted) setState(() => _savedMarkers = markers);
+    } on Exception catch (error) {
+      _showLocationMessage('Could not load saved map markers: $error');
+    }
+  }
+
+  Future<void> _persistSavedMarkers(List<_SavedMapMarker> markers) async {
+    final supportDirectory = await getApplicationSupportDirectory();
+    final file = File(p.join(supportDirectory.path, _savedMarkersFile));
+    await file.writeAsString(
+      jsonEncode(markers.map((marker) => marker.toJson()).toList()),
+      flush: true,
+    );
+  }
+
+  Future<void> _showMapPointActions(LatLng point) async {
+    final coordinates = _formatLatLon(point);
+    final mgrs = Mgrs.forward([point.longitude, point.latitude], 5);
+    final result = await showDialog<_MapPointActionResult>(
+      context: context,
+      useRootNavigator: true,
+      builder: (_) =>
+          _MapPointActionsDialog(coordinates: coordinates, mgrs: mgrs),
+    );
+    if (!mounted || result == null) return;
+    if (result.action == _MapPointAction.copyLatLon) {
+      await _copyCoordinates(coordinates, label: 'Latitude/longitude copied');
+      return;
+    }
+    if (result.action == _MapPointAction.copyMgrs) {
+      await _copyCoordinates(mgrs, label: 'MGRS copied');
+      return;
+    }
+    if (result.action == _MapPointAction.routeCar ||
+        result.action == _MapPointAction.routeBicycle) {
+      await _startRoute(
+        point,
+        result.action == _MapPointAction.routeCar
+            ? VehicleProfile.car
+            : VehicleProfile.bicycle,
+      );
+      return;
+    }
+    final trimmedName = result.name.trim();
+    if (trimmedName.isEmpty) {
+      _showLocationMessage('Enter a name for this map marker.');
+      return;
+    }
+    final mapPath = _archivePath;
+    if (mapPath == null) return;
+    final marker = _SavedMapMarker(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      name: trimmedName,
+      description: result.description.trim(),
+      latitude: point.latitude,
+      longitude: point.longitude,
+      mapPath: mapPath,
+    );
+    final updated = [..._savedMarkers, marker];
+    try {
+      await _persistSavedMarkers(updated);
+    } on Exception catch (error) {
+      _showLocationMessage('Could not save map marker: $error');
+      return;
+    }
+    if (mounted) setState(() => _savedMarkers = updated);
+  }
+
+  Future<void> _restoreRoutingData() async {
+    try {
+      final supportDirectory = await getApplicationSupportDirectory();
+      final storage = LocalFileStorage(
+        directory: p.join(supportDirectory.path, _routingGraphDirectory),
+      );
+      var exists = true;
+      for (final profileName in routingBundleProfiles) {
+        final profile = VehicleProfile.all[profileName]!;
+        if (!await storage.exists(
+          routingBundleGraphId,
+          profile: profile,
+        )) {
+          exists = false;
+          break;
+        }
+      }
+      if (mounted) setState(() => _hasRoutingData = exists);
+    } on Exception catch (error) {
+      _showLocationMessage('Could not check offline routing data: $error');
+    }
+  }
+
+  Future<bool> _importRoutingData() async {
+    String? stagedBundlePath;
+    Directory? stagedGraphDirectory;
+    try {
+      String sourceName;
+      String? sourcePath;
+      String? sourceUri;
+      int? sourceSizeBytes;
+      if (Platform.isAndroid) {
+        final selection = await _androidMapImportChannel
+            .invokeMapMethod<String, Object?>('pickMapFile');
+        if (!mounted || selection == null) return false;
+        sourceName = selection['name'] as String? ?? '';
+        sourceUri = selection['uri'] as String?;
+        final size = selection['sizeBytes'];
+        sourceSizeBytes = size is num && size > 0 ? size.toInt() : null;
+        if (sourceName.isEmpty || sourceUri == null) {
+          throw const FormatException(
+            'The selected routing file did not include a readable URI.',
+          );
+        }
+      } else {
+        final selection = await FilePicker.pickFile(
+          type: FileType.custom,
+          allowedExtensions: const ['zip'],
+        );
+        if (!mounted || selection == null) return false;
+        sourcePath = selection.path;
+        sourceName = selection.name;
+        if (sourcePath == null) {
+          throw const FormatException('The selected file could not be opened.');
+        }
+      }
+      if (p.extension(sourceName).toLowerCase() != '.zip') {
+        throw const FormatException(
+          'Choose a prebuilt routing bundle .zip created on a computer.',
+        );
+      }
+
+      final supportDirectory = await getApplicationSupportDirectory();
+      if (Platform.isAndroid && sourceSizeBytes != null) {
+        final availableBytes = await _androidMapImportChannel.invokeMethod<int>(
+          'availableStorageBytes',
+        );
+        if (availableBytes != null &&
+            availableBytes < sourceSizeBytes * 2) {
+          throw FormatException(
+            'Not enough free device storage to copy and extract this routing '
+            'bundle. The file is about ${_formatStorageSize(sourceSizeBytes)} '
+            'and '
+            'only ${_formatStorageSize(availableBytes)} is available.',
+          );
+        }
+      }
+      stagedBundlePath = p.join(
+        supportDirectory.path,
+        'routing-bundle.zip.part',
+      );
+      final stagedBundleFile = File(stagedBundlePath);
+      final graphDirectory = Directory(
+        p.join(supportDirectory.path, _routingGraphDirectory),
+      );
+      stagedGraphDirectory = Directory('${graphDirectory.path}.part');
+      final backupGraphDirectory = Directory(
+        '${graphDirectory.path}.previous',
+      );
+      if (await stagedGraphDirectory.exists()) {
+        await stagedGraphDirectory.delete(recursive: true);
+      }
+      if (mounted) {
+        setState(() => _routingMessage = 'Copying routing bundle…');
+      }
+      try {
+        if (sourceUri != null) {
+          await _androidMapImportChannel.invokeMethod<void>('copyMapFile', {
+            'uri': sourceUri,
+            'destination': stagedBundlePath,
+          });
+        } else {
+          await File(sourcePath!).copy(stagedBundlePath);
+        }
+        if (mounted) {
+          setState(() => _routingMessage = 'Installing prebuilt route graphs…');
+        }
+        final regionName = await compute(
+          extractRoutingBundle,
+          RoutingBundleImportRequest(
+            archivePath: stagedBundlePath,
+            stagingDirectoryPath: stagedGraphDirectory.path,
+          ),
+        );
+        if (await backupGraphDirectory.exists()) {
+          await backupGraphDirectory.delete(recursive: true);
+        }
+        final hadPreviousGraphs = await graphDirectory.exists();
+        if (hadPreviousGraphs) {
+          await graphDirectory.rename(backupGraphDirectory.path);
+        }
+        try {
+          await stagedGraphDirectory.rename(graphDirectory.path);
+        } on Exception {
+          if (hadPreviousGraphs && await backupGraphDirectory.exists()) {
+            await backupGraphDirectory.rename(graphDirectory.path);
+          }
+          rethrow;
+        }
+        if (await backupGraphDirectory.exists()) {
+          await backupGraphDirectory.delete(recursive: true);
+        }
+        if (!await LocalFileStorage(
+          directory: graphDirectory.path,
+        ).exists(routingBundleGraphId, profile: VehicleProfile.car)) {
+          throw const FormatException(
+            'The installed routing bundle does not contain a usable car graph.',
+          );
+        }
+        if (!mounted) return false;
+        setState(() {
+          _hasRoutingData = true;
+          _activeRoute = null;
+        });
+        _showLocationMessage('$regionName routing graphs imported.');
+        return true;
+      } on Exception {
+        rethrow;
+      } finally {
+        if (await stagedBundleFile.exists()) await stagedBundleFile.delete();
+        if (!Platform.isAndroid) await FilePicker.clearTemporaryFiles();
+      }
+    } on Exception catch (error) {
+      if (mounted) {
+        _showLocationMessage('Could not import routing data: $error');
+      }
+      return false;
+    } on Error catch (error) {
+      if (mounted) {
+        _showLocationMessage('Routing data import failed unexpectedly: $error');
+      }
+      return false;
+    } finally {
+      if (mounted) setState(() => _routingMessage = null);
+      if (stagedBundlePath != null) {
+        final bundleFile = File(stagedBundlePath);
+        if (await bundleFile.exists()) await bundleFile.delete();
+      }
+      if (stagedGraphDirectory != null && await stagedGraphDirectory.exists()) {
+        await stagedGraphDirectory.delete(recursive: true);
+      }
+    }
+  }
+
+  Future<void> _startRoute(LatLng destination, VehicleProfile profile) async {
+    if (_currentPosition == null) await _locateMe();
+    if (!mounted) return;
+    final position = _currentPosition;
+    if (position == null) {
+      _showLocationMessage('Get a GPS location before requesting a route.');
+      return;
+    }
+
+    if (!_hasRoutingData) {
+      final imported = await _importRoutingData();
+      if (!imported || !mounted) return;
+    }
+
+    final supportDirectory = await getApplicationSupportDirectory();
+    final storagePath = p.join(supportDirectory.path, _routingGraphDirectory);
+    final storage = LocalFileStorage(directory: storagePath);
+    try {
+      if (!await storage.exists(routingBundleGraphId, profile: profile)) {
+        throw StateError(
+          'The imported routing bundle does not include a ${profile.name} graph.',
+        );
+      }
+      if (mounted) {
+        setState(() {
+          _activeRoute = null;
+          _routingMessage = 'Calculating route…';
+        });
+      }
+      final latestPosition = _currentPosition ?? position;
+      final routeStart = GeoCoordinate(
+        lat: latestPosition.latitude,
+        lon: latestPosition.longitude,
+      );
+      final routeEnd = GeoCoordinate(
+        lat: destination.latitude,
+        lon: destination.longitude,
+      );
+      final route = await AStarRouter(
+        storage: storage,
+        graphId: routingBundleGraphId,
+        profile: profile,
+        maxSnapMeters: 1000,
+      ).findRoute(routeStart, routeEnd);
+      if (!mounted) return;
+      if (!route.found) {
+        _showLocationMessage(
+          'No ${profile.name} route was found. Check that the imported '
+          'routing region covers both points and supports this travel mode.',
+        );
+        return;
+      }
+      setState(() {
+        _activeRoute = _ActiveRoute(
+          route: route,
+          profile: profile,
+          instructions: buildRouteInstructions(route.geometry),
+          mapPoints: route.geometry
+              .map((point) => LatLng(point.lat, point.lon))
+              .toList(growable: false),
+          progressMeters: 0,
+        );
+      });
+      _scaffoldKey.currentState?.closeDrawer();
+    } on Exception catch (error) {
+      if (mounted) _showLocationMessage('Could not calculate route: $error');
+    } on Error catch (error) {
+      if (mounted) {
+        _showLocationMessage('Route calculation failed unexpectedly: $error');
+      }
+    } finally {
+      if (mounted) setState(() => _routingMessage = null);
+    }
+  }
+
+  void _updateRouteProgress(Position position) {
+    final activeRoute = _activeRoute;
+    if (activeRoute == null) return;
+    final progress = routeProgressMeters(
+      activeRoute.route.geometry,
+      GeoCoordinate(lat: position.latitude, lon: position.longitude),
+    );
+    if ((progress - activeRoute.progressMeters).abs() < 3) return;
+    setState(() {
+      _activeRoute = activeRoute.copyWith(
+        progressMeters: math.max(activeRoute.progressMeters, progress),
+      );
+    });
+  }
+
+  Future<void> _unloadRoutingData() async {
+    if (!_hasRoutingData || _routingMessage != null) return;
+    final unload = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Remove routing data?'),
+        content: const Text(
+          'The imported prebuilt car and bicycle routing graphs will be '
+          'removed. Your display map will not be affected.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Remove routing data'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || unload != true) return;
+    try {
+      final supportDirectory = await getApplicationSupportDirectory();
+      final legacyPbfFile = File(
+        p.join(supportDirectory.path, _legacyRoutingPbfFile),
+      );
+      if (await legacyPbfFile.exists()) await legacyPbfFile.delete();
+      final graphDirectory = Directory(
+        p.join(supportDirectory.path, _routingGraphDirectory),
+      );
+      if (await graphDirectory.exists()) {
+        await graphDirectory.delete(recursive: true);
+      }
+      setState(() {
+        _hasRoutingData = false;
+        _activeRoute = null;
+      });
+      _scaffoldKey.currentState?.closeDrawer();
+      _showLocationMessage('Routing data removed.');
+    } on Exception catch (error) {
+      _showLocationMessage('Could not remove routing data: $error');
+    }
+  }
+
+  Future<void> _showSavedMarker(_SavedMapMarker marker) async {
+    final coordinates = _formatLatLon(
+      LatLng(marker.latitude, marker.longitude),
+    );
+    final mgrs = Mgrs.forward([marker.longitude, marker.latitude], 5);
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(marker.name),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (marker.description.trim().isNotEmpty) ...[
+              Text(marker.description),
+              const SizedBox(height: 12),
+            ],
+            Text('Latitude, longitude\n$coordinates'),
+            const SizedBox(height: 12),
+            Text('MGRS\n$mgrs'),
+          ],
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () => _copyCoordinates(
+              coordinates,
+              label: 'Latitude/longitude copied',
+            ),
+            icon: const Icon(Icons.copy_rounded),
+            label: const Text('Copy lat/lon'),
+          ),
+          FilledButton.tonalIcon(
+            onPressed: () => _copyCoordinates(mgrs, label: 'MGRS copied'),
+            icon: const Icon(Icons.copy_rounded),
+            label: const Text('Copy MGRS'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openSavedPoint(_SavedMapMarker marker) {
+    _scaffoldKey.currentState?.closeDrawer();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_archivePath == marker.mapPath && _isMapReady) {
+        _mapController.move(
+          LatLng(marker.latitude, marker.longitude),
+          math.max(15, _mapController.camera.zoom),
+        );
+      }
+      unawaited(_showSavedMarker(marker));
+    });
+  }
+
+  Future<void> _copyCoordinates(String value, {required String label}) async {
+    await Clipboard.setData(ClipboardData(text: value));
+    if (mounted) _showLocationMessage(label);
+  }
 
   Future<void> _restoreOverlayPresets() async {
     try {
@@ -318,6 +805,8 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
 
   @override
   void dispose() {
+    unawaited(_locationStatusSubscription?.cancel());
+    unawaited(_positionSubscription?.cancel());
     _style?.dispose();
     super.dispose();
   }
@@ -338,6 +827,8 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
     Map<String, Object?>? newStyleDocument;
     GeoPackageCatalog? newGeoPackage;
     try {
+      await _savedMarkersLoad;
+      if (!mounted) return;
       String sourceName;
       String? sourcePath;
       String? sourceUri;
@@ -485,6 +976,8 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
       previousArchive?.dispose();
       newStyle = null;
       newArchive = null;
+      _hasAskedAboutLocation = false;
+      await _askToEnableLocation();
     } on Exception catch (error) {
       newStyle?.dispose();
       newArchive?.dispose();
@@ -521,6 +1014,7 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
 
   Future<void> _restoreSavedMap() async {
     try {
+      await _savedMarkersLoad;
       final supportDirectory = await getApplicationSupportDirectory();
       final marker = File(p.join(supportDirectory.path, _activeArchiveFile));
       if (!await marker.exists()) {
@@ -585,6 +1079,7 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
         _error = null;
       });
       await _removeStaleArchives(supportDirectory, archivePath);
+      await _askToEnableLocation();
     } on Exception catch (error) {
       if (mounted) {
         setState(() {
@@ -703,15 +1198,16 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
         return;
       }
 
+      _startLocationStatusUpdates();
       final position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.bestForNavigation,
-          timeLimit: Duration(seconds: 30),
+        locationSettings: _locationSettings(
+          timeLimit: const Duration(seconds: 30),
         ),
       );
       if (!mounted) return;
 
       setState(() => _currentPosition = position);
+      _startPositionTracking();
       final maxZoom = _archive == null
           ? 20.0
           : math.max(20.0, _archive!.maximumZoom.toDouble());
@@ -740,6 +1236,218 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
     } finally {
       if (mounted) setState(() => _isLocating = false);
     }
+  }
+
+  LocationSettings _locationSettings({Duration? timeLimit}) {
+    final accuracy = _useEnhancedLocation
+        ? LocationAccuracy.bestForNavigation
+        : LocationAccuracy.high;
+    if (Platform.isAndroid) {
+      return AndroidSettings(
+        accuracy: accuracy,
+        distanceFilter: 0,
+        intervalDuration: const Duration(seconds: 1),
+        forceLocationManager: !_useEnhancedLocation,
+        timeLimit: timeLimit,
+      );
+    }
+    return LocationSettings(
+      accuracy: accuracy,
+      distanceFilter: 0,
+      timeLimit: timeLimit,
+    );
+  }
+
+  Future<void> _askToEnableLocation() async {
+    if (_hasAskedAboutLocation || !mounted) return;
+    _hasAskedAboutLocation = true;
+    final enable = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Enable device location?'),
+        content: const Text(
+          'Use your device GPS to show your position and direction on this map? '
+          'You can enable it later with the location button.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Not now'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.of(context).pop(true),
+            icon: const Icon(Icons.my_location_rounded),
+            label: const Text('Enable location'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && enable == true) await _locateMe();
+  }
+
+  Future<void> _toggleEnhancedLocation(bool enabled) async {
+    setState(() => _useEnhancedLocation = enabled);
+    final previousSubscription = _positionSubscription;
+    _positionSubscription = null;
+    await previousSubscription?.cancel();
+    if (!mounted || _currentPosition == null) return;
+    _startPositionTracking();
+  }
+
+  Future<void> _unloadMap() async {
+    if (_isLoading || (_archive == null && _geoPackage == null)) return;
+    final unload = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Unload this map?'),
+        content: const Text(
+          'The imported map and its local search index will be removed from '
+          'this device. You can load the original file again later.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Unload map'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || unload != true) return;
+
+    final archivePath = _archivePath;
+    try {
+      final supportDirectory = await getApplicationSupportDirectory();
+      final marker = File(p.join(supportDirectory.path, _activeArchiveFile));
+      if (await marker.exists()) await marker.delete();
+    } on Exception catch (error) {
+      _showLocationMessage('Could not clear the saved map selection: $error');
+      return;
+    }
+
+    await _positionSubscription?.cancel();
+    await _locationStatusSubscription?.cancel();
+    _positionSubscription = null;
+    _locationStatusSubscription = null;
+    final style = _style;
+    final archive = _archive;
+    _style = null;
+    _archive = null;
+    _styleRequest++;
+    style?.dispose();
+    archive?.dispose();
+    setState(() {
+      _styleDocument = null;
+      _geoPackage = null;
+      _geoPackageFilter = null;
+      _archivePath = null;
+      _archiveName = null;
+      _currentPosition = null;
+      _deviceLocationStatus = null;
+      _activeRoute = null;
+      _isMapReady = false;
+      _visibleVectorLayers = const {};
+      _vectorLayerFilterOptions = const [];
+      _featureFilterOptions = const [];
+      _enabledFeatureFilterIds = const {};
+    });
+    final remainingMarkers = _savedMarkers
+        .where((marker) => marker.mapPath != archivePath)
+        .toList(growable: false);
+    try {
+      await _persistSavedMarkers(remainingMarkers);
+      if (mounted) setState(() => _savedMarkers = remainingMarkers);
+    } on Exception catch (error) {
+      _showLocationMessage(
+        'Could not remove saved markers for this map: $error',
+      );
+    }
+    _scaffoldKey.currentState?.closeDrawer();
+
+    if (archivePath != null) {
+      try {
+        for (final file in [
+          File(archivePath),
+          File('$archivePath.spatial.sqlite'),
+          File('$archivePath.spatial.sqlite.building'),
+        ]) {
+          if (await file.exists()) await file.delete();
+        }
+      } on FileSystemException catch (error) {
+        _showLocationMessage(
+          'The map was unloaded, but some map files could not be removed: $error',
+        );
+        return;
+      }
+    }
+    _showLocationMessage('Map unloaded.');
+  }
+
+  void _startLocationStatusUpdates() {
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS)) {
+      return;
+    }
+    _locationStatusSubscription ??= _locationStatusEvents
+        .receiveBroadcastStream()
+        .listen(
+          _onDeviceLocationStatus,
+          onError: (Object error) {
+            _showLocationMessage('Could not read GPS status: $error');
+          },
+        );
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_enableSatelliteStatus());
+    }
+  }
+
+  Future<void> _enableSatelliteStatus() async {
+    try {
+      await _locationStatusChannel.invokeMethod<void>('start');
+    } on PlatformException catch (error) {
+      _showLocationMessage('Could not start GPS satellite tracking: $error');
+    }
+  }
+
+  void _onDeviceLocationStatus(dynamic event) {
+    if (event is! Map<Object?, Object?>) return;
+    final heading = event['headingDegrees'];
+    final used = event['satellitesUsed'];
+    final visible = event['satellitesVisible'];
+    final cn0 = event['averageCn0DbHz'];
+    final available = event['satellitesAvailable'];
+    if (!mounted) return;
+    setState(() {
+      _deviceLocationStatus = _DeviceLocationStatus(
+        headingDegrees: heading is num ? heading.toDouble() : null,
+        satellitesUsed: used is num ? used.toInt() : null,
+        satellitesVisible: visible is num ? visible.toInt() : null,
+        averageCn0DbHz: cn0 is num ? cn0.toDouble() : null,
+        satellitesAvailable: available is bool ? available : null,
+      );
+    });
+  }
+
+  void _startPositionTracking() {
+    if (_positionSubscription != null) return;
+    _positionSubscription =
+        Geolocator.getPositionStream(locationSettings: _locationSettings())
+            .listen(
+              (position) {
+                if (mounted) {
+                  setState(() => _currentPosition = position);
+                  _updateRouteProgress(position);
+                }
+              },
+              onError: (Object error) {
+                _showLocationMessage('Live GPS updates stopped: $error');
+                _positionSubscription = null;
+              },
+            );
   }
 
   void _showLocationMessage(
@@ -798,6 +1506,26 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
         onThemeModeChanged: widget.onThemeModeChanged,
         onCreditsSelected: widget.onCreditsSelected,
         hasMap: _archive != null || _geoPackage != null,
+        useEnhancedLocation: _useEnhancedLocation,
+        onEnhancedLocationChanged: _toggleEnhancedLocation,
+        showDirectionLine: _showDirectionLine,
+        onShowDirectionLineChanged: (enabled) =>
+            setState(() => _showDirectionLine = enabled),
+        directionLineLength: _directionLineLength,
+        onDirectionLineLengthChanged: (value) =>
+            setState(() => _directionLineLength = value),
+        directionLineWidth: _directionLineWidth,
+        onDirectionLineWidthChanged: (value) =>
+            setState(() => _directionLineWidth = value),
+        onUnloadMap: _unloadMap,
+        hasRoutingData: _hasRoutingData,
+        onImportRoutingData: () {
+          _scaffoldKey.currentState?.closeDrawer();
+          unawaited(_importRoutingData());
+        },
+        onUnloadRoutingData: _unloadRoutingData,
+        savedMarkers: _savedMarkers,
+        onSavedPointSelected: _openSavedPoint,
         hasGeoPackage: _geoPackage != null,
         isMapReady: _isMapReady,
         vectorLayerFilterOptions: _vectorLayerFilterOptions,
@@ -864,48 +1592,102 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
           ),
         ],
       ),
-      body: SafeArea(
-        top: false,
-        child: style == null || archive == null
-            ? _geoPackage == null
-                  ? _EmptyMapState(
-                      error: _error,
-                      isLoading: _isLoading,
-                      onOpenMap: _openMapFile,
-                      loadingMessage: _loadingMessage,
-                    )
-                  : _GeoPackageMapView(
-                      key: ValueKey(_geoPackage!.path),
-                      controller: _mapController,
-                      catalog: _geoPackage!,
-                      archiveName:
-                          _archiveName ?? p.basename(_geoPackage!.path),
-                      position: _currentPosition,
-                      isLocating: _isLocating,
-                      onLocate: _locateMe,
-                      isDark: _isDark,
-                      filter:
-                          _geoPackageFilter ??
-                          GeoPackageMapFilter.all(_geoPackage!.layers),
-                      onFilterChanged: (filter) =>
-                          setState(() => _geoPackageFilter = filter),
-                      onMapReady: _setMapReady,
-                    )
-            : _OfflineMapView(
-                controller: _mapController,
-                style: style,
-                archive: archive,
-                archiveName: _archiveName ?? archive.metadata.name,
-                position: _currentPosition,
-                isLocating: _isLocating,
-                onLocate: _locateMe,
-                isDark: _isDark,
-                visibleVectorLayers: _visibleVectorLayers,
-                styleDocument: _styleDocument!,
-                featureFilterOptions: _featureFilterOptions,
-                enabledFeatureFilterIds: _enabledFeatureFilterIds,
-                onMapReady: _setMapReady,
+      bottomNavigationBar: _activeRoute == null
+          ? null
+          : _RouteNavigationBar(
+              activeRoute: _activeRoute!,
+              speedMetersPerSecond: _currentPosition?.speed ?? 0,
+              onEndRoute: () => setState(() => _activeRoute = null),
+            ),
+      body: Stack(
+        children: [
+          SafeArea(
+            top: false,
+            child: style == null || archive == null
+                ? _geoPackage == null
+                      ? _EmptyMapState(
+                          error: _error,
+                          isLoading: _isLoading,
+                          onOpenMap: _openMapFile,
+                          loadingMessage: _loadingMessage,
+                        )
+                      : _GeoPackageMapView(
+                          key: ValueKey(_geoPackage!.path),
+                          controller: _mapController,
+                          catalog: _geoPackage!,
+                          archiveName:
+                              _archiveName ?? p.basename(_geoPackage!.path),
+                          position: _currentPosition,
+                          locationStatus: _deviceLocationStatus,
+                          savedMarkers: _activeSavedMarkers,
+                          onLongPress: _showMapPointActions,
+                          onSavedMarkerTap: _showSavedMarker,
+                          isLocating: _isLocating,
+                          onLocate: _locateMe,
+                          isDark: _isDark,
+                          showDirectionLine: _showDirectionLine,
+                          directionLineLength: _directionLineLength,
+                          directionLineWidth: _directionLineWidth,
+                          routePoints: _activeRoute?.mapPoints ?? const [],
+                          filter:
+                              _geoPackageFilter ??
+                              GeoPackageMapFilter.all(_geoPackage!.layers),
+                          onFilterChanged: (filter) =>
+                              setState(() => _geoPackageFilter = filter),
+                          onMapReady: _setMapReady,
+                        )
+                : _OfflineMapView(
+                    controller: _mapController,
+                    style: style,
+                    archive: archive,
+                    archiveName: _archiveName ?? archive.metadata.name,
+                    position: _currentPosition,
+                    locationStatus: _deviceLocationStatus,
+                    savedMarkers: _activeSavedMarkers,
+                    onLongPress: _showMapPointActions,
+                    onSavedMarkerTap: _showSavedMarker,
+                    isLocating: _isLocating,
+                    onLocate: _locateMe,
+                    isDark: _isDark,
+                    showDirectionLine: _showDirectionLine,
+                    directionLineLength: _directionLineLength,
+                    directionLineWidth: _directionLineWidth,
+                    routePoints: _activeRoute?.mapPoints ?? const [],
+                    visibleVectorLayers: _visibleVectorLayers,
+                    styleDocument: _styleDocument!,
+                    featureFilterOptions: _featureFilterOptions,
+                    enabledFeatureFilterIds: _enabledFeatureFilterIds,
+                    onMapReady: _setMapReady,
+                  ),
+          ),
+          if (_routingMessage != null)
+            Positioned.fill(
+              child: ColoredBox(
+                color: Colors.black26,
+                child: Center(
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const CircularProgressIndicator(),
+                          const SizedBox(height: 16),
+                          Text(_routingMessage!),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'Large PBF files are scanned to find roads in the '
+                            'route area. This may take several minutes.',
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
+            ),
+        ],
       ),
     );
   }
@@ -959,6 +1741,20 @@ class _AppDrawer extends StatelessWidget {
     required this.onThemeModeChanged,
     required this.onCreditsSelected,
     required this.hasMap,
+    required this.useEnhancedLocation,
+    required this.onEnhancedLocationChanged,
+    required this.showDirectionLine,
+    required this.onShowDirectionLineChanged,
+    required this.directionLineLength,
+    required this.onDirectionLineLengthChanged,
+    required this.directionLineWidth,
+    required this.onDirectionLineWidthChanged,
+    required this.onUnloadMap,
+    required this.hasRoutingData,
+    required this.onImportRoutingData,
+    required this.onUnloadRoutingData,
+    required this.savedMarkers,
+    required this.onSavedPointSelected,
     required this.hasGeoPackage,
     required this.isMapReady,
     required this.vectorLayerFilterOptions,
@@ -978,6 +1774,20 @@ class _AppDrawer extends StatelessWidget {
   final ValueChanged<ThemeMode> onThemeModeChanged;
   final VoidCallback onCreditsSelected;
   final bool hasMap;
+  final bool useEnhancedLocation;
+  final ValueChanged<bool> onEnhancedLocationChanged;
+  final bool showDirectionLine;
+  final ValueChanged<bool> onShowDirectionLineChanged;
+  final double directionLineLength;
+  final ValueChanged<double> onDirectionLineLengthChanged;
+  final double directionLineWidth;
+  final ValueChanged<double> onDirectionLineWidthChanged;
+  final VoidCallback onUnloadMap;
+  final bool hasRoutingData;
+  final VoidCallback onImportRoutingData;
+  final VoidCallback onUnloadRoutingData;
+  final List<_SavedMapMarker> savedMarkers;
+  final ValueChanged<_SavedMapMarker> onSavedPointSelected;
   final bool hasGeoPackage;
   final bool isMapReady;
   final List<MbTilesLayerFilterOption> vectorLayerFilterOptions;
@@ -1066,6 +1876,137 @@ class _AppDrawer extends StatelessWidget {
               title: const Text('Dark mode'),
               subtitle: const Text('Change the map and app appearance'),
             ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 8, 20, 4),
+              child: Text('LOCATION & DIRECTION'),
+            ),
+            SwitchListTile(
+              key: const Key('enhanced_location_toggle'),
+              value: useEnhancedLocation,
+              onChanged: onEnhancedLocationChanged,
+              secondary: const Icon(Icons.public_rounded),
+              title: const Text('Enhanced location'),
+              subtitle: const Text(
+                'Allow network-assisted location; may use mobile data',
+              ),
+            ),
+            SwitchListTile(
+              key: const Key('direction_line_toggle'),
+              value: showDirectionLine,
+              onChanged: onShowDirectionLineChanged,
+              secondary: const Icon(Icons.navigation_rounded),
+              title: const Text('Direction line'),
+              subtitle: const Text('Show the direction you are facing'),
+            ),
+            if (showDirectionLine) ...[
+              _MapIndicatorSlider(
+                key: const Key('direction_line_length_slider'),
+                label: 'Direction line length',
+                value: directionLineLength,
+                min: 24,
+                max: 90,
+                divisions: 11,
+                valueLabel: '${directionLineLength.round()} px',
+                onChanged: onDirectionLineLengthChanged,
+              ),
+              _MapIndicatorSlider(
+                key: const Key('direction_line_width_slider'),
+                label: 'Direction line width',
+                value: directionLineWidth,
+                min: 1,
+                max: 4,
+                divisions: 6,
+                valueLabel: '${directionLineWidth.toStringAsFixed(1)} px',
+                onChanged: onDirectionLineWidthChanged,
+              ),
+            ],
+            const Divider(height: 28, indent: 20, endIndent: 20),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Text(
+                'OFFLINE ROUTING',
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: colors.primary,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                ),
+              ),
+            ),
+            ListTile(
+              key: const Key('import_routing_data_button'),
+              leading: const Icon(Icons.alt_route_rounded),
+              title: Text(
+                hasRoutingData
+                    ? 'Replace prebuilt routing data'
+                    : 'Import prebuilt routing data',
+              ),
+              subtitle: const Text(
+                'Select a routing bundle .zip generated on a computer',
+              ),
+              onTap: onImportRoutingData,
+            ),
+            if (hasRoutingData)
+              ListTile(
+                key: const Key('unload_routing_data_button'),
+                leading: const Icon(Icons.delete_outline_rounded),
+                title: const Text('Remove routing data'),
+                subtitle: const Text(
+                  'Delete the imported car and bicycle route graphs',
+                ),
+                onTap: onUnloadRoutingData,
+              ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Text(
+                'Build a routing bundle from an OSM PBF on a computer, then '
+                'import the .zip here. The phone calculates routes from the '
+                'prepared regional graphs.',
+              ),
+            ),
+            const Divider(height: 28, indent: 20, endIndent: 20),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Text(
+                'SAVED POINTS',
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: colors.primary,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                ),
+              ),
+            ),
+            if (savedMarkers.isEmpty)
+              const ListTile(
+                leading: Icon(Icons.bookmark_border_rounded),
+                title: Text('No saved points'),
+                subtitle: Text('Long-press the map to save a named point'),
+              )
+            else
+              for (final marker in savedMarkers)
+                ListTile(
+                  key: ValueKey('saved_point_${marker.id}'),
+                  leading: const Icon(Icons.place_rounded),
+                  title: Text(marker.name),
+                  subtitle: Text(
+                    marker.description.trim().isEmpty
+                        ? _formatLatLon(
+                            LatLng(marker.latitude, marker.longitude),
+                          )
+                        : marker.description,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => onSavedPointSelected(marker),
+                ),
+            if (hasMap)
+              ListTile(
+                key: const Key('unload_map_button'),
+                leading: const Icon(Icons.eject_rounded),
+                title: const Text('Unload map'),
+                subtitle: const Text('Remove the active map from this device'),
+                onTap: onUnloadMap,
+              ),
             const Divider(height: 28, indent: 20, endIndent: 20),
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
@@ -1541,9 +2482,17 @@ class _OfflineMapView extends StatefulWidget {
     required this.archive,
     required this.archiveName,
     required this.position,
+    required this.locationStatus,
+    required this.savedMarkers,
+    required this.onLongPress,
+    required this.onSavedMarkerTap,
     required this.isLocating,
     required this.onLocate,
     required this.isDark,
+    required this.showDirectionLine,
+    required this.directionLineLength,
+    required this.directionLineWidth,
+    required this.routePoints,
     required this.visibleVectorLayers,
     required this.styleDocument,
     required this.featureFilterOptions,
@@ -1556,9 +2505,17 @@ class _OfflineMapView extends StatefulWidget {
   final MbTilesVectorTileProvider archive;
   final String archiveName;
   final Position? position;
+  final _DeviceLocationStatus? locationStatus;
+  final List<_SavedMapMarker> savedMarkers;
+  final ValueChanged<LatLng> onLongPress;
+  final ValueChanged<_SavedMapMarker> onSavedMarkerTap;
   final bool isLocating;
   final VoidCallback onLocate;
   final bool isDark;
+  final bool showDirectionLine;
+  final double directionLineLength;
+  final double directionLineWidth;
+  final List<LatLng> routePoints;
   final Set<String> visibleVectorLayers;
   final Map<String, Object?> styleDocument;
   final List<MbTilesFeatureFilterOption> featureFilterOptions;
@@ -1572,6 +2529,7 @@ class _OfflineMapView extends StatefulWidget {
 class _OfflineMapViewState extends State<_OfflineMapView> {
   double _cameraZoom = 0;
   double _latitude = 64;
+  double _cameraRotation = 0;
   late vector.Theme _activeTheme = _buildActiveTheme();
 
   MapController get controller => widget.controller;
@@ -1616,6 +2574,7 @@ class _OfflineMapViewState extends State<_OfflineMapView> {
             initialZoom: archive.metadata.centerZoom ?? 4.5,
             minZoom: 2,
             maxZoom: math.max(20.0, archive.maximumZoom.toDouble()),
+            onLongPress: (_, point) => widget.onLongPress(point),
             onMapReady: () {
               _updateCamera(controller.camera);
               widget.onMapReady();
@@ -1637,6 +2596,24 @@ class _OfflineMapViewState extends State<_OfflineMapView> {
               sprites: style.sprites,
               logger: const vector.Logger.console(),
             ),
+            if (widget.routePoints.length > 1)
+              PolylineLayer(
+                polylines: [
+                  Polyline(
+                    points: widget.routePoints,
+                    color: Theme.of(context).colorScheme.primary,
+                    strokeWidth: 5,
+                  ),
+                ],
+              ),
+            if (widget.savedMarkers.isNotEmpty)
+              MarkerLayer(
+                markers: _savedMapMarkers(
+                  markers: widget.savedMarkers,
+                  onTap: widget.onSavedMarkerTap,
+                  isDark: isDark,
+                ),
+              ),
             if (position != null)
               CircleLayer(
                 circles: [
@@ -1657,25 +2634,37 @@ class _OfflineMapViewState extends State<_OfflineMapView> {
                 markers: [
                   Marker(
                     point: LatLng(position!.latitude, position!.longitude),
-                    width: 36,
-                    height: 36,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.primary,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: Theme.of(context).colorScheme.surface,
-                          width: 4,
-                        ),
-                        boxShadow: const [
-                          BoxShadow(color: Colors.black26, blurRadius: 8),
-                        ],
-                      ),
+                    width: widget.directionLineLength * 2 + 52,
+                    height: widget.directionLineLength * 2 + 52,
+                    child: _CurrentLocationArrow(
+                      headingDegrees:
+                          widget.locationStatus?.headingDegrees ??
+                          _positionHeading(position!),
+                      showDirectionLine: widget.showDirectionLine,
+                      directionLineLength: widget.directionLineLength,
+                      directionLineWidth: widget.directionLineWidth,
                     ),
                   ),
                 ],
               ),
           ],
+        ),
+        Positioned(
+          left: 16,
+          top: 16,
+          child: _GpsStatusIndicator(
+            position: position,
+            status: widget.locationStatus,
+            isDark: isDark,
+          ),
+        ),
+        Positioned(
+          right: 16,
+          top: 16,
+          child: _MapNorthIndicator(
+            rotationDegrees: _cameraRotation,
+            onReset: () => controller.rotate(0),
+          ),
         ),
         Positioned(
           left: 12,
@@ -1732,11 +2721,23 @@ class _OfflineMapViewState extends State<_OfflineMapView> {
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Text(
-                '$archiveName · © OpenStreetMap contributors · OpenMapTiles',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.labelSmall,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (widget.savedMarkers.isEmpty)
+                    Text(
+                      'Long-press the map to save a named marker',
+                      style: Theme.of(context).textTheme.labelSmall
+                          ?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                  Text(
+                    '$archiveName · © OpenStreetMap contributors · OpenMapTiles',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall,
+                  ),
+                ],
               ),
             ),
           ),
@@ -1753,12 +2754,14 @@ class _OfflineMapViewState extends State<_OfflineMapView> {
   void _updateCamera(MapCamera camera) {
     if (!mounted ||
         ((_cameraZoom - camera.zoom).abs() < 0.01 &&
-            (_latitude - camera.center.latitude).abs() < 0.01)) {
+            (_latitude - camera.center.latitude).abs() < 0.01 &&
+            (_cameraRotation - camera.rotation).abs() < 0.1)) {
       return;
     }
     setState(() {
       _cameraZoom = camera.zoom;
       _latitude = camera.center.latitude;
+      _cameraRotation = camera.rotation;
     });
   }
 
@@ -1778,9 +2781,17 @@ class _GeoPackageMapView extends StatefulWidget {
     required this.catalog,
     required this.archiveName,
     required this.position,
+    required this.locationStatus,
+    required this.savedMarkers,
+    required this.onLongPress,
+    required this.onSavedMarkerTap,
     required this.isLocating,
     required this.onLocate,
     required this.isDark,
+    required this.showDirectionLine,
+    required this.directionLineLength,
+    required this.directionLineWidth,
+    required this.routePoints,
     required this.filter,
     required this.onFilterChanged,
     required this.onMapReady,
@@ -1790,9 +2801,17 @@ class _GeoPackageMapView extends StatefulWidget {
   final GeoPackageCatalog catalog;
   final String archiveName;
   final Position? position;
+  final _DeviceLocationStatus? locationStatus;
+  final List<_SavedMapMarker> savedMarkers;
+  final ValueChanged<LatLng> onLongPress;
+  final ValueChanged<_SavedMapMarker> onSavedMarkerTap;
   final bool isLocating;
   final VoidCallback onLocate;
   final bool isDark;
+  final bool showDirectionLine;
+  final double directionLineLength;
+  final double directionLineWidth;
+  final List<LatLng> routePoints;
   final GeoPackageMapFilter filter;
   final ValueChanged<GeoPackageMapFilter> onFilterChanged;
   final VoidCallback onMapReady;
@@ -1808,6 +2827,7 @@ class _GeoPackageMapViewState extends State<_GeoPackageMapView> {
   int _loadRequest = 0;
   double _zoom = 4.5;
   double _latitude = 64;
+  double _cameraRotation = 0;
 
   @override
   void didUpdateWidget(covariant _GeoPackageMapView oldWidget) {
@@ -1824,10 +2844,13 @@ class _GeoPackageMapViewState extends State<_GeoPackageMapView> {
   }
 
   void _scheduleLoad(MapCamera camera) {
-    if (_zoom != camera.zoom || _latitude != camera.center.latitude) {
+    if (_zoom != camera.zoom ||
+        _latitude != camera.center.latitude ||
+        _cameraRotation != camera.rotation) {
       setState(() {
         _zoom = camera.zoom;
         _latitude = camera.center.latitude;
+        _cameraRotation = camera.rotation;
       });
     }
     _loadTimer?.cancel();
@@ -1925,6 +2948,7 @@ class _GeoPackageMapViewState extends State<_GeoPackageMapView> {
             initialZoom: 4.5,
             minZoom: 2,
             maxZoom: 20,
+            onLongPress: (_, point) => widget.onLongPress(point),
             initialCameraFit: widget.catalog.bounds == null
                 ? null
                 : CameraFit.bounds(
@@ -1942,7 +2966,25 @@ class _GeoPackageMapViewState extends State<_GeoPackageMapView> {
           children: [
             if (polygons.isNotEmpty) PolygonLayer(polygons: polygons),
             if (lines.isNotEmpty) PolylineLayer(polylines: lines),
+            if (widget.routePoints.length > 1)
+              PolylineLayer(
+                polylines: [
+                  Polyline(
+                    points: widget.routePoints,
+                    color: Theme.of(context).colorScheme.primary,
+                    strokeWidth: 5,
+                  ),
+                ],
+              ),
             if (markers.isNotEmpty) MarkerLayer(markers: markers),
+            if (widget.savedMarkers.isNotEmpty)
+              MarkerLayer(
+                markers: _savedMapMarkers(
+                  markers: widget.savedMarkers,
+                  onTap: widget.onSavedMarkerTap,
+                  isDark: widget.isDark,
+                ),
+              ),
             if (widget.position != null)
               CircleLayer(
                 circles: [
@@ -1969,20 +3011,15 @@ class _GeoPackageMapViewState extends State<_GeoPackageMapView> {
                       widget.position!.latitude,
                       widget.position!.longitude,
                     ),
-                    width: 36,
-                    height: 36,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.primary,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: Theme.of(context).colorScheme.surface,
-                          width: 4,
-                        ),
-                        boxShadow: const [
-                          BoxShadow(color: Colors.black26, blurRadius: 8),
-                        ],
-                      ),
+                    width: widget.directionLineLength * 2 + 52,
+                    height: widget.directionLineLength * 2 + 52,
+                    child: _CurrentLocationArrow(
+                      headingDegrees:
+                          widget.locationStatus?.headingDegrees ??
+                          _positionHeading(widget.position!),
+                      showDirectionLine: widget.showDirectionLine,
+                      directionLineLength: widget.directionLineLength,
+                      directionLineWidth: widget.directionLineWidth,
                     ),
                   ),
                 ],
@@ -1990,7 +3027,24 @@ class _GeoPackageMapViewState extends State<_GeoPackageMapView> {
           ],
         ),
         Positioned(
+          left: 16,
           top: 16,
+          child: _GpsStatusIndicator(
+            position: widget.position,
+            status: widget.locationStatus,
+            isDark: widget.isDark,
+          ),
+        ),
+        Positioned(
+          top: 16,
+          right: 16,
+          child: _MapNorthIndicator(
+            rotationDegrees: _cameraRotation,
+            onReset: () => widget.controller.rotate(0),
+          ),
+        ),
+        Positioned(
+          top: 78,
           right: 16,
           child: _GeoPackageFilterButton(
             filter: widget.filter,
@@ -2052,11 +3106,23 @@ class _GeoPackageMapViewState extends State<_GeoPackageMapView> {
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Text(
-                '${widget.archiveName} · © OpenStreetMap contributors',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.labelSmall,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (widget.savedMarkers.isEmpty)
+                    Text(
+                      'Long-press the map to save a named marker',
+                      style: Theme.of(context).textTheme.labelSmall
+                          ?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                  Text(
+                    '${widget.archiveName} · © OpenStreetMap contributors',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall,
+                  ),
+                ],
               ),
             ),
           ),
@@ -2416,6 +3482,690 @@ class _MapControl extends StatelessWidget {
   }
 }
 
+class _MapIndicatorSlider extends StatelessWidget {
+  const _MapIndicatorSlider({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.divisions,
+    required this.valueLabel,
+    required this.onChanged,
+  });
+
+  final String label;
+  final double value;
+  final double min;
+  final double max;
+  final int divisions;
+  final String valueLabel;
+  final ValueChanged<double> onChanged;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(child: Text(label)),
+            Text(valueLabel, style: Theme.of(context).textTheme.labelSmall),
+          ],
+        ),
+        Slider(
+          value: value,
+          min: min,
+          max: max,
+          divisions: divisions,
+          onChanged: onChanged,
+        ),
+      ],
+    ),
+  );
+}
+
+class _ActiveRoute {
+  _ActiveRoute({
+    required this.route,
+    required this.profile,
+    required this.instructions,
+    required this.mapPoints,
+    required this.progressMeters,
+  });
+
+  final GeoRoute route;
+  final VehicleProfile profile;
+  final List<RouteInstruction> instructions;
+  final List<LatLng> mapPoints;
+  final double progressMeters;
+
+  _ActiveRoute copyWith({double? progressMeters}) => _ActiveRoute(
+    route: route,
+    profile: profile,
+    instructions: instructions,
+    mapPoints: mapPoints,
+    progressMeters: progressMeters ?? this.progressMeters,
+  );
+
+  RouteInstruction? get nextInstruction {
+    for (final instruction in instructions) {
+      if (instruction.distanceAlongRoute > progressMeters + 8) {
+        return instruction;
+      }
+    }
+    return null;
+  }
+}
+
+class _RouteNavigationBar extends StatelessWidget {
+  const _RouteNavigationBar({
+    required this.activeRoute,
+    required this.speedMetersPerSecond,
+    required this.onEndRoute,
+  });
+
+  final _ActiveRoute activeRoute;
+  final double speedMetersPerSecond;
+  final VoidCallback onEndRoute;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final next = activeRoute.nextInstruction;
+    final remainingMeters = math.max(
+      0.0,
+      activeRoute.route.distanceMeters - activeRoute.progressMeters,
+    );
+    final isArrived = remainingMeters < 25;
+    final instructionDistance = next == null
+        ? remainingMeters
+        : math.max(0.0, next.distanceAlongRoute - activeRoute.progressMeters);
+    return Material(
+      color: colors.surfaceContainer,
+      elevation: 8,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
+          child: Row(
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colors.primaryContainer,
+                  shape: BoxShape.circle,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: Icon(
+                    isArrived
+                        ? Icons.flag_rounded
+                        : activeRoute.profile == VehicleProfile.bicycle
+                        ? Icons.directions_bike_rounded
+                        : Icons.directions_car_rounded,
+                    color: colors.onPrimaryContainer,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      isArrived
+                          ? 'Arrived at destination'
+                          : '${next?.text ?? 'Continue to destination'} in '
+                                '${_formatRouteDistance(instructionDistance)}',
+                      key: const Key('route_next_instruction'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleSmall
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      'Total ${_formatRouteDistance(activeRoute.route.distanceMeters)}'
+                      '  ·  GPS ${_formatSpeed(speedMetersPerSecond)}',
+                      key: const Key('route_distance_and_speed'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall
+                          ?.copyWith(color: colors.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                key: const Key('end_route_button'),
+                tooltip: 'End route',
+                onPressed: onEndRoute,
+                icon: const Icon(Icons.close_rounded),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+String _formatRouteDistance(double meters) => meters >= 1000
+    ? '${(meters / 1000).toStringAsFixed(1)} km'
+    : '${meters.round()} m';
+
+String _formatSpeed(double metersPerSecond) {
+  final kilometersPerHour = math.max(0.0, metersPerSecond) * 3.6;
+  return '${kilometersPerHour.round()} km/h';
+}
+
+class _DeviceLocationStatus {
+  const _DeviceLocationStatus({
+    required this.headingDegrees,
+    required this.satellitesUsed,
+    required this.satellitesVisible,
+    required this.averageCn0DbHz,
+    required this.satellitesAvailable,
+  });
+
+  final double? headingDegrees;
+  final int? satellitesUsed;
+  final int? satellitesVisible;
+  final double? averageCn0DbHz;
+  final bool? satellitesAvailable;
+}
+
+class _SavedMapMarker {
+  const _SavedMapMarker({
+    required this.id,
+    required this.name,
+    this.description = '',
+    required this.latitude,
+    required this.longitude,
+    required this.mapPath,
+  });
+
+  final String id;
+  final String name;
+  final String description;
+  final double latitude;
+  final double longitude;
+  final String mapPath;
+
+  Map<String, Object> toJson() => {
+    'id': id,
+    'name': name,
+    'description': description,
+    'latitude': latitude,
+    'longitude': longitude,
+    'mapPath': mapPath,
+  };
+
+  static _SavedMapMarker fromJson(Object? value) {
+    if (value is! Map ||
+        value['id'] is! String ||
+        value['name'] is! String ||
+        (value['description'] != null && value['description'] is! String) ||
+        value['latitude'] is! num ||
+        value['longitude'] is! num ||
+        value['mapPath'] is! String) {
+      throw const FormatException('A saved map marker has invalid fields.');
+    }
+    final latitude = (value['latitude'] as num).toDouble();
+    final longitude = (value['longitude'] as num).toDouble();
+    if (!latitude.isFinite ||
+        !longitude.isFinite ||
+        latitude < -90 ||
+        latitude > 90 ||
+        longitude < -180 ||
+        longitude > 180) {
+      throw const FormatException(
+        'A saved map marker has invalid coordinates.',
+      );
+    }
+    return _SavedMapMarker(
+      id: value['id'] as String,
+      name: value['name'] as String,
+      description: value['description'] as String? ?? '',
+      latitude: latitude,
+      longitude: longitude,
+      mapPath: value['mapPath'] as String,
+    );
+  }
+}
+
+enum _MapPointAction {
+  copyLatLon,
+  copyMgrs,
+  saveMarker,
+  routeCar,
+  routeBicycle,
+}
+
+class _MapPointActionResult {
+  const _MapPointActionResult(
+    this.action, [
+    this.name = '',
+    this.description = '',
+  ]);
+
+  final _MapPointAction action;
+  final String name;
+  final String description;
+}
+
+String _formatLatLon(LatLng point) =>
+    '${point.latitude.toStringAsFixed(6)}, ${point.longitude.toStringAsFixed(6)}';
+
+class _MapPointActionsDialog extends StatefulWidget {
+  const _MapPointActionsDialog({required this.coordinates, required this.mgrs});
+
+  @override
+  State<_MapPointActionsDialog> createState() => _MapPointActionsDialogState();
+
+  final String coordinates;
+  final String mgrs;
+}
+
+class _MapPointActionsDialogState extends State<_MapPointActionsDialog> {
+  final _nameController = TextEditingController();
+  final _descriptionController = TextEditingController();
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _descriptionController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Map location'),
+    content: SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Latitude, longitude'),
+          SelectableText(widget.coordinates),
+          const SizedBox(height: 12),
+          const Text('MGRS'),
+          SelectableText(widget.mgrs),
+          const SizedBox(height: 16),
+          const Text('Get directions to this point'),
+          const SizedBox(height: 6),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(
+              context,
+              rootNavigator: true,
+            ).pop(const _MapPointActionResult(_MapPointAction.routeCar)),
+            icon: const Icon(Icons.directions_car_outlined),
+            label: const Text('Route by car'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(
+              context,
+              rootNavigator: true,
+            ).pop(const _MapPointActionResult(_MapPointAction.routeBicycle)),
+            icon: const Icon(Icons.directions_bike_outlined),
+            label: const Text('Route by bicycle'),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _nameController,
+            textCapitalization: TextCapitalization.words,
+            decoration: const InputDecoration(
+              labelText: 'Optional marker name',
+              hintText: 'e.g. Trailhead',
+            ),
+            onChanged: (_) => setState(() {}),
+            onSubmitted: _saveMarker,
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _descriptionController,
+            textCapitalization: TextCapitalization.sentences,
+            minLines: 2,
+            maxLines: 4,
+            decoration: const InputDecoration(
+              labelText: 'Optional description',
+              hintText: 'Add details about this point',
+              alignLabelWithHint: true,
+            ),
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton.icon(
+        onPressed: () => Navigator.of(
+          context,
+          rootNavigator: true,
+        ).pop(const _MapPointActionResult(_MapPointAction.copyLatLon)),
+        icon: const Icon(Icons.copy_rounded),
+        label: const Text('Copy lat/lon'),
+      ),
+      TextButton.icon(
+        onPressed: () => Navigator.of(
+          context,
+          rootNavigator: true,
+        ).pop(const _MapPointActionResult(_MapPointAction.copyMgrs)),
+        icon: const Icon(Icons.copy_rounded),
+        label: const Text('Copy MGRS'),
+      ),
+      FilledButton.icon(
+        onPressed: _nameController.text.trim().isEmpty
+            ? null
+            : () => _saveMarker(_nameController.text),
+        icon: const Icon(Icons.bookmark_add_outlined),
+        label: const Text('Save marker'),
+      ),
+      TextButton(
+        onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+        child: const Text('Close'),
+      ),
+    ],
+  );
+
+  void _saveMarker(String name) {
+    final trimmedName = name.trim();
+    if (trimmedName.isEmpty) return;
+    Navigator.of(context, rootNavigator: true).pop(
+      _MapPointActionResult(
+        _MapPointAction.saveMarker,
+        trimmedName,
+        _descriptionController.text.trim(),
+      ),
+    );
+  }
+}
+
+List<Marker> _savedMapMarkers({
+  required List<_SavedMapMarker> markers,
+  required ValueChanged<_SavedMapMarker> onTap,
+  required bool isDark,
+}) => [
+  for (final marker in markers)
+    Marker(
+      point: LatLng(marker.latitude, marker.longitude),
+      width: 152,
+      height: 62,
+      alignment: Alignment.bottomCenter,
+      child: GestureDetector(
+        key: ValueKey('saved_map_marker_${marker.id}'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () => onTap(marker),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              constraints: const BoxConstraints(maxWidth: 140),
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: isDark ? const Color(0xFF252A26) : Colors.white,
+                borderRadius: BorderRadius.circular(8),
+                boxShadow: const [
+                  BoxShadow(color: Colors.black26, blurRadius: 4),
+                ],
+              ),
+              child: Text(
+                marker.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11),
+              ),
+            ),
+            Icon(
+              Icons.location_pin,
+              color: isDark ? const Color(0xFFFFC857) : const Color(0xFFB44820),
+              size: 30,
+            ),
+          ],
+        ),
+      ),
+    ),
+];
+
+double? _positionHeading(Position position) {
+  if (position.speed < 0.5 || !position.heading.isFinite) return null;
+  return position.heading;
+}
+
+class _CurrentLocationArrow extends StatefulWidget {
+  const _CurrentLocationArrow({
+    required this.headingDegrees,
+    required this.showDirectionLine,
+    required this.directionLineLength,
+    required this.directionLineWidth,
+  });
+
+  final double? headingDegrees;
+  final bool showDirectionLine;
+  final double directionLineLength;
+  final double directionLineWidth;
+
+  @override
+  State<_CurrentLocationArrow> createState() => _CurrentLocationArrowState();
+}
+
+class _CurrentLocationArrowState extends State<_CurrentLocationArrow>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 220),
+  );
+  late double _displayHeading = widget.headingDegrees ?? 0;
+  late Animation<double> _headingAnimation = AlwaysStoppedAnimation(
+    _displayHeading,
+  );
+
+  @override
+  void didUpdateWidget(covariant _CurrentLocationArrow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextHeading = widget.headingDegrees;
+    if (nextHeading == null || oldWidget.headingDegrees == nextHeading) return;
+    _controller.removeStatusListener(_updateDisplayedHeading);
+    _displayHeading = _headingAnimation.value;
+    final delta = ((nextHeading - _displayHeading + 540) % 360) - 180;
+    final target = _displayHeading + delta;
+    _headingAnimation = Tween<double>(
+      begin: _displayHeading,
+      end: target,
+    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic));
+    _controller
+      ..reset()
+      ..forward();
+    _controller.addStatusListener(_updateDisplayedHeading);
+  }
+
+  void _updateDisplayedHeading(AnimationStatus status) {
+    if (status != AnimationStatus.completed) return;
+    _displayHeading = _headingAnimation.value % 360;
+    _controller.removeStatusListener(_updateDisplayedHeading);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final extent = widget.directionLineLength + 26;
+    return AnimatedBuilder(
+      animation: _headingAnimation,
+      builder: (context, _) => CustomPaint(
+        size: Size.square(extent * 2),
+        painter: _DirectionLinePainter(
+          headingDegrees: _headingAnimation.value,
+          lineLength: widget.directionLineLength,
+          lineWidth: widget.directionLineWidth,
+          showLine: widget.showDirectionLine && widget.headingDegrees != null,
+          color: colors.primary.withValues(alpha: 0.84),
+        ),
+        child: Center(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: colors.primary,
+              shape: BoxShape.circle,
+              border: Border.all(color: colors.surface, width: 3),
+              boxShadow: const [
+                BoxShadow(color: Colors.black26, blurRadius: 8),
+              ],
+            ),
+            child: SizedBox.square(
+              dimension: 30,
+              child: Center(
+                child: widget.headingDegrees == null
+                    ? Icon(Icons.circle, size: 11, color: colors.onPrimary)
+                    : Transform.rotate(
+                        angle: _headingAnimation.value * math.pi / 180,
+                        child: Icon(
+                          Icons.navigation_rounded,
+                          size: 22,
+                          color: colors.onPrimary,
+                        ),
+                      ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DirectionLinePainter extends CustomPainter {
+  const _DirectionLinePainter({
+    required this.headingDegrees,
+    required this.lineLength,
+    required this.lineWidth,
+    required this.showLine,
+    required this.color,
+  });
+
+  final double headingDegrees;
+  final double lineLength;
+  final double lineWidth;
+  final bool showLine;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (!showLine) return;
+    canvas
+      ..save()
+      ..translate(size.width / 2, size.height / 2)
+      ..rotate(headingDegrees * math.pi / 180)
+      ..drawLine(
+        Offset(0, -18),
+        Offset(0, -lineLength - 18),
+        Paint()
+          ..color = color
+          ..strokeWidth = lineWidth
+          ..strokeCap = StrokeCap.round,
+      )
+      ..restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _DirectionLinePainter oldDelegate) =>
+      oldDelegate.headingDegrees != headingDegrees ||
+      oldDelegate.lineLength != lineLength ||
+      oldDelegate.lineWidth != lineWidth ||
+      oldDelegate.showLine != showLine ||
+      oldDelegate.color != color;
+}
+
+class _GpsStatusIndicator extends StatelessWidget {
+  const _GpsStatusIndicator({
+    required this.position,
+    required this.status,
+    required this.isDark,
+  });
+
+  final Position? position;
+  final _DeviceLocationStatus? status;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final status = this.status;
+    final accuracy = position?.accuracy;
+    final satellites =
+        kIsWeb ||
+            defaultTargetPlatform != TargetPlatform.android ||
+            status?.satellitesAvailable == false
+        ? 'Satellite data unavailable'
+        : status?.satellitesUsed != null
+        ? '${status!.satellitesUsed} of ${status.satellitesVisible ?? '—'} satellites'
+        : 'Waiting for satellite fix';
+    final signal = _signalQuality(status, accuracy);
+
+    return Semantics(
+      label: 'GPS status. $satellites. Signal $signal.',
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 220),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        decoration: BoxDecoration(
+          color: colors.surface.withValues(alpha: isDark ? 0.94 : 0.97),
+          borderRadius: BorderRadius.circular(14),
+          boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 8)],
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.gps_fixed_rounded, size: 16, color: colors.primary),
+                const SizedBox(width: 7),
+                Flexible(
+                  child: Text(
+                    satellites,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelMedium
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 3),
+            Text(
+              'Signal: $signal${accuracy == null ? '' : ' · ±${accuracy.round()} m'}',
+              style: Theme.of(context).textTheme.labelSmall
+                  ?.copyWith(color: colors.onSurfaceVariant),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _signalQuality(_DeviceLocationStatus? status, double? accuracy) {
+    final cn0 = status?.averageCn0DbHz;
+    if (cn0 != null) {
+      if (cn0 >= 30) return 'Strong';
+      if (cn0 >= 20) return 'Fair';
+      return 'Weak';
+    }
+    if (status?.satellitesAvailable == true && status?.satellitesUsed == 0) {
+      return 'Searching';
+    }
+    if (accuracy == null) return 'Acquiring';
+    if (accuracy <= 10) return 'Estimated good';
+    if (accuracy <= 30) return 'Estimated fair';
+    return 'Estimated weak';
+  }
+}
+
 class MapScaleIndicator extends StatelessWidget {
   const MapScaleIndicator({
     super.key,
@@ -2479,6 +4229,69 @@ class MapScaleIndicator extends StatelessWidget {
       if (candidate <= targetMeters) return candidate;
     }
     return base / 2;
+  }
+}
+
+class _MapNorthIndicator extends StatelessWidget {
+  const _MapNorthIndicator({
+    required this.rotationDegrees,
+    required this.onReset,
+  });
+
+  final double rotationDegrees;
+  final VoidCallback onReset;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final normalizedRotation = (rotationDegrees % 360 + 360) % 360;
+    final signedRotation = normalizedRotation > 180
+        ? normalizedRotation - 360
+        : normalizedRotation;
+    final isRotated = signedRotation.abs() >= 0.5;
+    return Material(
+      key: const Key('map_north_indicator'),
+      color: colors.surface.withValues(alpha: 0.96),
+      borderRadius: BorderRadius.circular(20),
+      elevation: 2,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 10, top: 6, bottom: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Transform.rotate(
+                  angle: rotationDegrees * math.pi / 180,
+                  child: Icon(
+                    Icons.navigation_rounded,
+                    size: 20,
+                    color: colors.primary,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  'N',
+                  style: Theme.of(context).textTheme.labelLarge
+                      ?.copyWith(fontWeight: FontWeight.w800),
+                ),
+              ],
+            ),
+          ),
+          if (isRotated)
+            IconButton(
+              key: const Key('reset_map_rotation_button'),
+              tooltip: 'Reset map rotation to north',
+              visualDensity: VisualDensity.compact,
+              onPressed: onReset,
+              icon: const Icon(Icons.explore_off_rounded, size: 19),
+            )
+          else
+            const SizedBox(width: 10),
+        ],
+      ),
+    );
   }
 }
 

@@ -10,7 +10,7 @@ packages:
     source: hosted
     version: "2.0.1"
   archive:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: archive
       sha256: f773153144ce0456ae77d96bd247f2efd58efe4f3e5ad42616d0385c031aea11
@@ -248,6 +248,22 @@ packages:
     description: flutter
     source: sdk
     version: "0.0.0"
+  geo_osm_pbf:
+    dependency: transitive
+    description:
+      name: geo_osm_pbf
+      sha256: "351554844173b461b569990ac09aac0afcea502ae0b4b809aa6e66789053ac38"
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.0.0"
+  geo_route_finder:
+    dependency: "direct main"
+    description:
+      name: geo_route_finder
+      sha256: "88e3a540ed54edf43e53e05e7e0527758ca4b51d545d976fb5d3aad93012f614"
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.5.0"
   geolocator:
     dependency: "direct main"
     description:
@@ -433,7 +449,7 @@ packages:
     source: hosted
     version: "1.18.3"
   mgrs_dart:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: mgrs_dart
       sha256: "385e7168ecc77eb545220223c49eef8ab249da7bf57f22781c40a04d23fb196f"

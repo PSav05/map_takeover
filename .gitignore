@@ -67,3 +67,9 @@ app.*.map.json
 *.spatial.sqlite*
 *.mbtiles.part
 *.gpkg.part
+
+# Prebuilt offline routing bundles and compiled graph files.
+*-routing.zip
+*.graph
+*.index
+*.meta

@@ -7,6 +7,48 @@ credits. Import a `.mbtiles` or `.gpkg` file once; the saved map opens
 automatically on later launches and renders without a network connection or
 Mapbox token.
 
+On a loaded map, long-press anywhere to copy latitude/longitude or MGRS
+coordinates, optionally save a named marker with a description, or start a car
+or bicycle route. Saved points are listed by name in the drawer; selecting one
+centers the map and opens its coordinate details. Use the drawer's location controls
+to tune the facing-direction line or opt in to enhanced,
+network-assisted location (which may use mobile data). **Unload map** clears
+the active map and its local search index; the original file can be imported
+again later.
+
+## Offline car and bicycle routing
+
+Generate routing graphs on a computer rather than making the phone parse the
+PBF. Install Flutter/Dart on the computer, get the app's dependencies from the
+repository root with `flutter pub get`, then run:
+
+```powershell
+dart run tool/build_routing_bundle.dart `
+  "C:\maps\finland-latest.osm.pbf" `
+  "C:\maps\finland-routing.zip" `
+  Finland
+```
+
+The tool builds reusable car and bicycle road graphs for the entire selected
+PBF region and packages them in one ZIP. Building can take time and use
+substantial memory, but it happens on the computer and only needs to be done
+again when updating the OSM extract or app graph format. Copy the ZIP to the
+phone, open the app drawer, choose **Import prebuilt routing data**, and select
+it. After import, long-press a destination and choose **Route by car** or
+**Route by bicycle**. The phone loads the prepared graph and calculates a route;
+it does not parse the PBF or build a new road graph. The route is drawn on
+either supported display-map format. Its bottom panel shows GPS-based
+next-turn distance, route length, and current speed. Turn cues are inferred
+from road geometry; street names and voice guidance are not currently
+available.
+
+Choose a regional extract that covers the intended trips. A whole-country graph
+may be large and can still use substantial storage and memory on the phone;
+smaller regions are a safer starting point. The routing graph is independent of
+the display map and works without a network connection. Use **Remove routing
+data** in the drawer to delete the installed car and bicycle graphs without
+unloading the display map.
+
 ## Prepare the Finland map
 
 `android/finland-261008.osm.pbf` is raw OpenStreetMap data, not a renderable map

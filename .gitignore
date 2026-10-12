@@ -46,3 +46,16 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Offline map source data and generated map archives (large; keep local).
+/android/finland-261008.osm.pbf
+/android/finland.mbtiles
+/android/finland.gpkg
+/android/*.mbtiles
+/android/*.gpkg
+/android/*.pbf
+/android/*.osm.pbf
+/android/*.part
+/android/*.spatial.sqlite
+/android/*.spatial.sqlite.building
+/data/

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_map_vector_tiles/flutter_map_vector_tiles.dart'
@@ -12,6 +13,7 @@ import 'package:flutter_map_vector_tiles_mbtiles/flutter_map_vector_tiles_mbtile
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:map_takeover/geopackage_data.dart';
+import 'package:map_takeover/mbtiles_filters.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:map_takeover/offline_map_search.dart';
 import 'package:path/path.dart' as p;
@@ -102,6 +104,7 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
   final _mapController = MapController();
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   vector.Style? _style;
+  Map<String, Object?>? _styleDocument;
   MbTilesVectorTileProvider? _archive;
   GeoPackageCatalog? _geoPackage;
   String? _archivePath;
@@ -111,7 +114,10 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
   bool _isLoading = true;
   bool _isLocating = false;
   bool _isMapReady = false;
-  bool _essentialOnly = false;
+  Set<String> _visibleVectorLayers = const {};
+  List<MbTilesLayerFilterOption> _vectorLayerFilterOptions = const [];
+  List<MbTilesFeatureFilterOption> _featureFilterOptions = const [];
+  Set<String> _enabledFeatureFilterIds = const {};
   GeoPackageMapFilter? _geoPackageFilter;
   List<GeoPackageOverlayPreset> _overlayPresets = const [];
   Position? _currentPosition;
@@ -133,6 +139,18 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
         .where((preset) => preset.mapSignature == signature)
         .toList();
   }
+
+  Set<String> _initialVisibleVectorLayers(
+    vector.Theme theme,
+    List<MbTilesLayerFilterOption> options,
+  ) {
+    if (options.isNotEmpty) return {for (final option in options) option.id};
+    return theme.referencedSourceLayers[_sourceId] ?? const {};
+  }
+
+  Set<String> _initialFeatureFilters(
+    List<MbTilesFeatureFilterOption> options,
+  ) => {for (final option in options) option.id};
 
   Future<void> _restoreOverlayPresets() async {
     try {
@@ -317,6 +335,7 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
     String? archivePath;
     MbTilesVectorTileProvider? newArchive;
     vector.Style? newStyle;
+    Map<String, Object?>? newStyleDocument;
     GeoPackageCatalog? newGeoPackage;
     try {
       String sourceName;
@@ -407,12 +426,13 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
         }
         await prepareGeoPackageIndex(newGeoPackage);
       } else {
-        final (loadedStyle, openedArchive) = await _createStyle(
+        final (loadedStyle, openedArchive, styleDocument) = await _createStyle(
           archivePath,
           darkMode: _isDark,
         );
         newStyle = loadedStyle;
         newArchive = openedArchive;
+        newStyleDocument = styleDocument;
       }
       if (!mounted) {
         newStyle?.dispose();
@@ -431,20 +451,35 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
       await File(p.join(supportDirectory.path, _activeArchiveFile))
           .writeAsString(archiveName, flush: true);
 
+      final filterOptions = newArchive == null
+          ? const <MbTilesLayerFilterOption>[]
+          : parseMbTilesLayerFilterOptions(newArchive.metadata.values['json']);
+      final featureFilterOptions = newArchive == null
+          ? const <MbTilesFeatureFilterOption>[]
+          : parseMbTilesFeatureFilterOptions(
+              newArchive.metadata.values['json'],
+            );
+      final visibleVectorLayers = newArchive == null
+          ? const <String>{}
+          : _initialVisibleVectorLayers(newStyle!.theme, filterOptions);
       final previousStyle = _style;
       final previousArchive = _archive;
       setState(() {
         _style = newStyle;
+        _styleDocument = newStyleDocument;
         _archive = newArchive;
         _geoPackage = newGeoPackage;
         _geoPackageFilter = newGeoPackage == null
             ? null
             : GeoPackageMapFilter.all(newGeoPackage.layers);
+        _vectorLayerFilterOptions = filterOptions;
+        _featureFilterOptions = featureFilterOptions;
+        _enabledFeatureFilterIds = _initialFeatureFilters(featureFilterOptions);
+        _visibleVectorLayers = visibleVectorLayers;
         _archivePath = archivePath;
         _archiveName = p.basename(sourceName);
         _error = null;
         _isMapReady = false;
-        _essentialOnly = false;
       });
       previousStyle?.dispose();
       previousArchive?.dispose();
@@ -507,6 +542,7 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
 
       vector.Style? style;
       MbTilesVectorTileProvider? archive;
+      Map<String, Object?>? styleDocument;
       GeoPackageCatalog? geoPackage;
       if (p.extension(archiveName).toLowerCase() == '.gpkg') {
         setState(() => _loadingMessage = 'Preparing local map search index…');
@@ -516,23 +552,37 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
         final loaded = await _createStyle(archivePath, darkMode: _isDark);
         style = loaded.$1;
         archive = loaded.$2;
+        styleDocument = loaded.$3;
       }
       if (!mounted) {
         style?.dispose();
         archive?.dispose();
         return;
       }
+      final filterOptions = archive == null
+          ? const <MbTilesLayerFilterOption>[]
+          : parseMbTilesLayerFilterOptions(archive.metadata.values['json']);
+      final featureFilterOptions = archive == null
+          ? const <MbTilesFeatureFilterOption>[]
+          : parseMbTilesFeatureFilterOptions(archive.metadata.values['json']);
+      final visibleVectorLayers = archive == null
+          ? const <String>{}
+          : _initialVisibleVectorLayers(style!.theme, filterOptions);
       setState(() {
         _style = style;
+        _styleDocument = styleDocument;
         _archive = archive;
         _geoPackage = geoPackage;
         _geoPackageFilter = geoPackage == null
             ? null
             : GeoPackageMapFilter.all(geoPackage.layers);
+        _vectorLayerFilterOptions = filterOptions;
+        _featureFilterOptions = featureFilterOptions;
+        _enabledFeatureFilterIds = _initialFeatureFilters(featureFilterOptions);
+        _visibleVectorLayers = visibleVectorLayers;
         _archivePath = archivePath;
         _archiveName = archiveName;
         _error = null;
-        _essentialOnly = false;
       });
       await _removeStaleArchives(supportDirectory, archivePath);
     } on Exception catch (error) {
@@ -554,10 +604,8 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
     }
   }
 
-  Future<(vector.Style, MbTilesVectorTileProvider)> _createStyle(
-    String archivePath, {
-    required bool darkMode,
-  }) async {
+  Future<(vector.Style, MbTilesVectorTileProvider, Map<String, Object?>)>
+  _createStyle(String archivePath, {required bool darkMode}) async {
     final archive = await MbTilesVectorTileProvider.open(
       archivePath,
       logger: const vector.Logger.console(),
@@ -570,13 +618,19 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
     }
 
     try {
+      final styleAsset = darkMode
+          ? 'assets/finland-map-dark-style.json'
+          : 'assets/finland-map-style.json';
+      final styleDocument = (jsonDecode(
+        await rootBundle.loadString(styleAsset),
+      ) as Map).cast<String, Object?>();
       final style = await vector.StyleReader(
         uri: darkMode ? _darkStyleUri : _lightStyleUri,
         resolveProvider: (sourceId) async {
           return sourceId == _sourceId ? archive : null;
         },
       ).read();
-      return (style, archive);
+      return (style, archive, styleDocument);
     } on Exception {
       archive.dispose();
       rethrow;
@@ -589,7 +643,7 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
     final request = ++_styleRequest;
 
     try {
-      final (style, archive) = await _createStyle(
+      final (style, archive, styleDocument) = await _createStyle(
         archivePath,
         darkMode: _isDark,
       );
@@ -601,6 +655,7 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
       final previousStyle = _style;
       setState(() {
         _style = style;
+        _styleDocument = styleDocument;
         _archive = archive;
       });
       previousStyle?.dispose();
@@ -745,9 +800,32 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
         hasMap: _archive != null || _geoPackage != null,
         hasGeoPackage: _geoPackage != null,
         isMapReady: _isMapReady,
-        essentialOnly: _essentialOnly,
-        onEssentialOnlyChanged: (value) =>
-            setState(() => _essentialOnly = value),
+        vectorLayerFilterOptions: _vectorLayerFilterOptions,
+        visibleVectorLayers: _visibleVectorLayers,
+        featureFilterOptions: _featureFilterOptions,
+        enabledFeatureFilterIds: _enabledFeatureFilterIds,
+        onVectorLayerFilterChanged: (layerId, visible) {
+          setState(() {
+            final updated = {..._visibleVectorLayers};
+            if (visible) {
+              updated.add(layerId);
+            } else {
+              updated.remove(layerId);
+            }
+            _visibleVectorLayers = updated;
+          });
+        },
+        onFeatureFilterChanged: (filterId, enabled) {
+          setState(() {
+            final updated = {..._enabledFeatureFilterIds};
+            if (enabled) {
+              updated.add(filterId);
+            } else {
+              updated.remove(filterId);
+            }
+            _enabledFeatureFilterIds = updated;
+          });
+        },
         overlayPresets: _activeOverlayPresets,
         onOpenOverlaySelector: _openGeoPackageOverlaySelector,
         onSaveOverlayPreset: _saveOverlayPreset,
@@ -822,9 +900,10 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
                 isLocating: _isLocating,
                 onLocate: _locateMe,
                 isDark: _isDark,
-                essentialOnly: _essentialOnly,
-                onEssentialOnlyChanged: (value) =>
-                    setState(() => _essentialOnly = value),
+                visibleVectorLayers: _visibleVectorLayers,
+                styleDocument: _styleDocument!,
+                featureFilterOptions: _featureFilterOptions,
+                enabledFeatureFilterIds: _enabledFeatureFilterIds,
                 onMapReady: _setMapReady,
               ),
       ),
@@ -853,8 +932,6 @@ class _FinlandMapPageState extends State<FinlandMapPage> {
                   query: query,
                   maximumZoom: archive!.maximumZoom,
                   visibleBounds: camera.visibleBounds,
-                  visibleZoom: camera.zoom.floor(),
-                  essentialOnly: _essentialOnly,
                 ),
         ),
       ),
@@ -884,8 +961,12 @@ class _AppDrawer extends StatelessWidget {
     required this.hasMap,
     required this.hasGeoPackage,
     required this.isMapReady,
-    required this.essentialOnly,
-    required this.onEssentialOnlyChanged,
+    required this.vectorLayerFilterOptions,
+    required this.visibleVectorLayers,
+    required this.featureFilterOptions,
+    required this.enabledFeatureFilterIds,
+    required this.onVectorLayerFilterChanged,
+    required this.onFeatureFilterChanged,
     required this.overlayPresets,
     required this.onOpenOverlaySelector,
     required this.onSaveOverlayPreset,
@@ -899,8 +980,12 @@ class _AppDrawer extends StatelessWidget {
   final bool hasMap;
   final bool hasGeoPackage;
   final bool isMapReady;
-  final bool essentialOnly;
-  final ValueChanged<bool> onEssentialOnlyChanged;
+  final List<MbTilesLayerFilterOption> vectorLayerFilterOptions;
+  final Set<String> visibleVectorLayers;
+  final List<MbTilesFeatureFilterOption> featureFilterOptions;
+  final Set<String> enabledFeatureFilterIds;
+  final void Function(String layerId, bool visible) onVectorLayerFilterChanged;
+  final void Function(String filterId, bool enabled) onFeatureFilterChanged;
   final List<GeoPackageOverlayPreset> overlayPresets;
   final VoidCallback onOpenOverlaySelector;
   final VoidCallback onSaveOverlayPreset;
@@ -1009,6 +1094,51 @@ class _AppDrawer extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
               child: Text(
+                'FILTER',
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: colors.primary,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                ),
+              ),
+            ),
+            if (vectorLayerFilterOptions.isNotEmpty) ...[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+                child: Text(
+                  'Expand a layer, then choose the feature types to show.',
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: colors.onSurfaceVariant),
+                ),
+              ),
+              for (final option in vectorLayerFilterOptions)
+                _MbTilesLayerFilterCard(
+                  option: option,
+                  isVisible: visibleVectorLayers.contains(option.id),
+                  featureOptions: featureFilterOptions
+                      .where((filter) => filter.layerId == option.id)
+                      .toList(),
+                  enabledFeatureFilterIds: enabledFeatureFilterIds,
+                  onLayerVisibilityChanged: (visible) =>
+                      onVectorLayerFilterChanged(option.id, visible),
+                  onFeatureFilterChanged: onFeatureFilterChanged,
+                ),
+            ] else
+              ListTile(
+                leading: const Icon(Icons.filter_list_rounded),
+                title: Text(
+                  hasMap
+                      ? 'No vector layer filters available'
+                      : 'Open a vector MBTiles map',
+                ),
+                subtitle: const Text(
+                  'Filters are based on the map’s vector layer metadata',
+                ),
+              ),
+            const Divider(height: 28, indent: 20, endIndent: 20),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Text(
                 'MAP OVERLAYS',
                 style: Theme.of(context).textTheme.labelSmall?.copyWith(
                   color: colors.primary,
@@ -1062,19 +1192,15 @@ class _AppDrawer extends StatelessWidget {
                     onPressed: () => onDeleteOverlayPreset(preset),
                   ),
                 ),
-            ] else if (hasMap)
-              SwitchListTile(
-                key: const Key('drawer_labels_only_toggle'),
-                value: essentialOnly,
-                onChanged: isMapReady ? onEssentialOnlyChanged : null,
-                secondary: const Icon(Icons.label_outline),
-                title: const Text('Labels only'),
-                subtitle: const Text('Keep place and transport labels visible'),
-              )
-            else
+            ] else if (!hasMap)
               const ListTile(
                 leading: Icon(Icons.layers_outlined),
                 title: Text('Open a map to choose overlays'),
+              )
+            else
+              const ListTile(
+                leading: Icon(Icons.filter_list_rounded),
+                title: Text('Use the Filter section above'),
               ),
             Padding(
               padding: const EdgeInsets.all(20),
@@ -1088,6 +1214,113 @@ class _AppDrawer extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _MbTilesLayerFilterCard extends StatelessWidget {
+  const _MbTilesLayerFilterCard({
+    required this.option,
+    required this.isVisible,
+    required this.featureOptions,
+    required this.enabledFeatureFilterIds,
+    required this.onLayerVisibilityChanged,
+    required this.onFeatureFilterChanged,
+  });
+
+  final MbTilesLayerFilterOption option;
+  final bool isVisible;
+  final List<MbTilesFeatureFilterOption> featureOptions;
+  final Set<String> enabledFeatureFilterIds;
+  final ValueChanged<bool> onLayerVisibilityChanged;
+  final void Function(String filterId, bool enabled) onFeatureFilterChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final filtersByProperty = <String, List<MbTilesFeatureFilterOption>>{};
+    for (final filter in featureOptions) {
+      final property = filter.property.startsWith('__other__:')
+          ? filter.property.substring(10)
+          : filter.property;
+      (filtersByProperty[property] ??= []).add(filter);
+    }
+
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      clipBehavior: Clip.antiAlias,
+      child: ExpansionTile(
+        key: PageStorageKey<String>('filter_layer_${option.id}'),
+        leading: Icon(Icons.layers_outlined, color: colors.primary),
+        title: Text(option.label),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 3),
+          child: Text(
+            mbTilesLayerDescription(option.id),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        trailing: Switch(
+          key: ValueKey('mbtiles_filter_${option.id}'),
+          value: isVisible,
+          onChanged: onLayerVisibilityChanged,
+        ),
+        children: [
+          for (final group in filtersByProperty.entries)
+            _MbTilesFeatureCategoryGroup(
+              layerId: option.id,
+              property: group.key,
+              options: group.value,
+              enabledFeatureFilterIds: enabledFeatureFilterIds,
+              onFeatureFilterChanged: onFeatureFilterChanged,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MbTilesFeatureCategoryGroup extends StatelessWidget {
+  const _MbTilesFeatureCategoryGroup({
+    required this.layerId,
+    required this.property,
+    required this.options,
+    required this.enabledFeatureFilterIds,
+    required this.onFeatureFilterChanged,
+  });
+
+  final String layerId;
+  final String property;
+  final List<MbTilesFeatureFilterOption> options;
+  final Set<String> enabledFeatureFilterIds;
+  final void Function(String filterId, bool enabled) onFeatureFilterChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final selectedCount = options
+        .where((option) => enabledFeatureFilterIds.contains(option.id))
+        .length;
+    return ExpansionTile(
+      key: PageStorageKey<String>('filter_group_$layerId:$property'),
+      tilePadding: const EdgeInsets.only(left: 56, right: 16),
+      childrenPadding: const EdgeInsets.only(left: 28, right: 8, bottom: 8),
+      title: Text(mbTilesFeaturePropertyLabel(property)),
+      subtitle: Text('$selectedCount of ${options.length} types enabled'),
+      children: [
+        for (final option in options)
+          CheckboxListTile(
+            key: ValueKey('mbtiles_feature_filter_${option.id}'),
+            value: enabledFeatureFilterIds.contains(option.id),
+            onChanged: (enabled) =>
+                onFeatureFilterChanged(option.id, enabled ?? false),
+            title: Text(option.label),
+            subtitle: Text(option.description),
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            controlAffinity: ListTileControlAffinity.trailing,
+          ),
+      ],
     );
   }
 }
@@ -1311,8 +1544,10 @@ class _OfflineMapView extends StatefulWidget {
     required this.isLocating,
     required this.onLocate,
     required this.isDark,
-    required this.essentialOnly,
-    required this.onEssentialOnlyChanged,
+    required this.visibleVectorLayers,
+    required this.styleDocument,
+    required this.featureFilterOptions,
+    required this.enabledFeatureFilterIds,
     required this.onMapReady,
   });
 
@@ -1324,8 +1559,10 @@ class _OfflineMapView extends StatefulWidget {
   final bool isLocating;
   final VoidCallback onLocate;
   final bool isDark;
-  final bool essentialOnly;
-  final ValueChanged<bool> onEssentialOnlyChanged;
+  final Set<String> visibleVectorLayers;
+  final Map<String, Object?> styleDocument;
+  final List<MbTilesFeatureFilterOption> featureFilterOptions;
+  final Set<String> enabledFeatureFilterIds;
   final VoidCallback onMapReady;
 
   @override
@@ -1335,6 +1572,7 @@ class _OfflineMapView extends StatefulWidget {
 class _OfflineMapViewState extends State<_OfflineMapView> {
   double _cameraZoom = 0;
   double _latitude = 64;
+  late vector.Theme _activeTheme = _buildActiveTheme();
 
   MapController get controller => widget.controller;
   vector.Style get style => widget.style;
@@ -1344,7 +1582,24 @@ class _OfflineMapViewState extends State<_OfflineMapView> {
   bool get isLocating => widget.isLocating;
   VoidCallback get onLocate => widget.onLocate;
   bool get isDark => widget.isDark;
-  bool get essentialOnly => widget.essentialOnly;
+
+  @override
+  void didUpdateWidget(covariant _OfflineMapView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.style.theme.id != widget.style.theme.id ||
+        !identical(oldWidget.styleDocument, widget.styleDocument) ||
+        !identical(
+          oldWidget.featureFilterOptions,
+          widget.featureFilterOptions,
+        ) ||
+        !setEquals(oldWidget.visibleVectorLayers, widget.visibleVectorLayers) ||
+        !setEquals(
+          oldWidget.enabledFeatureFilterIds,
+          widget.enabledFeatureFilterIds,
+        )) {
+      _activeTheme = _buildActiveTheme();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1432,14 +1687,6 @@ class _OfflineMapViewState extends State<_OfflineMapView> {
           ),
         ),
         Positioned(
-          top: 16,
-          right: 16,
-          child: _LabelsOnlyToggle(
-            value: essentialOnly,
-            onChanged: widget.onEssentialOnlyChanged,
-          ),
-        ),
-        Positioned(
           right: 16,
           bottom: 100,
           child: Column(
@@ -1515,20 +1762,13 @@ class _OfflineMapViewState extends State<_OfflineMapView> {
     });
   }
 
-  vector.Theme get _activeTheme {
-    if (!essentialOnly) return style.theme;
-    final layers = style.theme.layers
-        .where(
-          (layer) => const {
-            'place',
-            'poi',
-            'transportation_name',
-            'housenumber',
-          }.contains(layer.sourceLayer),
-        )
-        .toList();
-    return vector.Theme(id: '${style.theme.id}-essentials', layers: layers);
-  }
+  vector.Theme _buildActiveTheme() => buildFilteredMbTilesTheme(
+    styleDocument: widget.styleDocument,
+    visibleLayerIds: widget.visibleVectorLayers,
+    enabledFeatureFilterIds: widget.enabledFeatureFilterIds,
+    featureFilterOptions: widget.featureFilterOptions,
+    styleId: style.theme.id,
+  );
 }
 
 class _GeoPackageMapView extends StatefulWidget {
@@ -1943,29 +2183,6 @@ Color _featureColor(GeoPackageFeature feature) {
   return const Color(0xFFBA713B);
 }
 
-class _LabelsOnlyToggle extends StatelessWidget {
-  const _LabelsOnlyToggle({required this.value, required this.onChanged});
-
-  final bool value;
-  final ValueChanged<bool> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.94),
-      borderRadius: BorderRadius.circular(20),
-      elevation: 2,
-      child: FilterChip(
-        key: const Key('labels_only_toggle'),
-        avatar: const Icon(Icons.text_fields_rounded, size: 18),
-        label: const Text('Labels only'),
-        selected: value,
-        onSelected: onChanged,
-      ),
-    );
-  }
-}
-
 class _GeoPackageFilterButton extends StatelessWidget {
   const _GeoPackageFilterButton({
     required this.filter,
@@ -2369,8 +2586,8 @@ class _OfflineMapSearchPageState extends State<OfflineMapSearchPage> {
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
               child: Text(
                 'Searches use only the imported map. Place names are searched '
-                'across Finland; zoom in on an area first for more detailed '
-                'street and address results.',
+                'across Finland. Street and address results use detailed tiles '
+                'in the current map view, even when zoomed out.',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),

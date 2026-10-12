@@ -94,9 +94,19 @@ and offline search. Save a selection with a custom name to reuse it for that
 map; saved presets remain available after restarting the app. The map's
 **Map layers** chip is also a shortcut to the overlay selector.
 
-MBTiles maps keep their **Labels only** setting in the same **Map overlays**
-drawer section. Their search uses tile labels, including place names and
-visible street/address detail at closer zoom levels.
+MBTiles vector maps expose a separate **Filter** section in the drawer with a
+toggle for each vector layer and individual class/subclass filters where the
+archive schema provides them (for example road classes, POI types, land-cover
+types, and boundary levels). The bundled style renders all 16 OpenMapTiles
+layers in the supplied archive. Its `building` layer does not include a
+building-type property, so the archive supports a buildings toggle but not
+separate building types.
+Offline search uses tile labels, including place names and visible
+street/address detail. Address searches use the archive's most detailed tiles
+within the current map view, regardless of the map's current zoom, and can pair
+a house-number point with a nearby street label. The MBTiles filter drawer
+groups options by layer and feature type, with short descriptions for each
+layer and category.
 
 ## Run and test
 
@@ -107,6 +117,6 @@ flutter test
 flutter analyze
 ```
 
-The bundled vector-tile style uses the OpenMapTiles source-layer schema and
-includes roads, water, land cover, borders, buildings, and place labels.
+The bundled light and dark vector-tile styles use all source layers listed in
+OpenMapTiles MBTiles metadata.
 OpenStreetMap attribution is shown on the map.

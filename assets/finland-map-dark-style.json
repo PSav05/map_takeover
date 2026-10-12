@@ -65,11 +65,32 @@
       }
     },
     {
+      "id": "aeroway-fill",
+      "type": "fill",
+      "source": "openmaptiles",
+      "source-layer": "aeroway",
+      "minzoom": 10,
+      "paint": {
+        "fill-color": "#3d403b",
+        "fill-opacity": 0.9
+      }
+    },
+    {
+      "id": "aeroway-lines",
+      "type": "line",
+      "source": "openmaptiles",
+      "source-layer": "aeroway",
+      "minzoom": 10,
+      "paint": {
+        "line-color": "#66675f",
+        "line-width": 2
+      }
+    },
+    {
       "id": "boundary",
       "type": "line",
       "source": "openmaptiles",
       "source-layer": "boundary",
-      "filter": ["==", "admin_level", 2],
       "paint": {
         "line-color": "#ae7779",
         "line-width": 1.2,
@@ -101,6 +122,34 @@
       "paint": {
         "fill-color": "#46534b",
         "fill-opacity": 0.9
+      }
+    },
+    {
+      "id": "parks",
+      "type": "fill",
+      "source": "openmaptiles",
+      "source-layer": "park",
+      "minzoom": 4,
+      "paint": {
+        "fill-color": "#29412e",
+        "fill-opacity": 0.85
+      }
+    },
+    {
+      "id": "park-names",
+      "type": "symbol",
+      "source": "openmaptiles",
+      "source-layer": "park",
+      "minzoom": 10,
+      "layout": {
+        "text-field": "{name}",
+        "text-font": ["Roboto"],
+        "text-size": 10
+      },
+      "paint": {
+        "text-color": "#a8c49c",
+        "text-halo-color": "#171d1a",
+        "text-halo-width": 1
       }
     },
     {
@@ -160,6 +209,75 @@
         "text-color": "#e6c8a8",
         "text-halo-color": "#171d1a",
         "text-halo-width": 1.6
+      }
+    },
+    {
+      "id": "airport-names",
+      "type": "symbol",
+      "source": "openmaptiles",
+      "source-layer": "aerodrome_label",
+      "minzoom": 8,
+      "layout": {
+        "text-field": "{name}",
+        "text-font": ["Roboto"],
+        "text-size": 11
+      },
+      "paint": {
+        "text-color": "#c3c8c2",
+        "text-halo-color": "#171d1a",
+        "text-halo-width": 1.5
+      }
+    },
+    {
+      "id": "mountain-peaks",
+      "type": "symbol",
+      "source": "openmaptiles",
+      "source-layer": "mountain_peak",
+      "minzoom": 7,
+      "layout": {
+        "text-field": "{name}",
+        "text-font": ["Roboto"],
+        "text-size": 10,
+        "text-offset": [0, 0.8]
+      },
+      "paint": {
+        "text-color": "#c2af95",
+        "text-halo-color": "#171d1a",
+        "text-halo-width": 1.5
+      }
+    },
+    {
+      "id": "water-names",
+      "type": "symbol",
+      "source": "openmaptiles",
+      "source-layer": "water_name",
+      "minzoom": 5,
+      "layout": {
+        "text-field": "{name}",
+        "text-font": ["Roboto"],
+        "text-size": 10
+      },
+      "paint": {
+        "text-color": "#91b7c7",
+        "text-halo-color": "#171d1a",
+        "text-halo-width": 1.2
+      }
+    },
+    {
+      "id": "house-numbers",
+      "type": "symbol",
+      "source": "openmaptiles",
+      "source-layer": "housenumber",
+      "minzoom": 14,
+      "layout": {
+        "text-field": "{housenumber}",
+        "text-font": ["Roboto"],
+        "text-size": 9
+      },
+      "paint": {
+        "text-color": "#c2bba9",
+        "text-halo-color": "#171d1a",
+        "text-halo-width": 1
       }
     }
   ]

@@ -59,3 +59,11 @@ app.*.map.json
 /android/*.spatial.sqlite
 /android/*.spatial.sqlite.building
 /data/
+
+# Local map archives and generated indexes, wherever they are stored.
+*.mbtiles
+*.gpkg
+*.pbf
+*.spatial.sqlite*
+*.mbtiles.part
+*.gpkg.part

@@ -33,6 +33,12 @@ void main() {
       (1 << 14) - 1 - addressTile.$2,
       _makeTile({'housenumber': '12', 'street': 'Main Street'}),
     ]);
+    database.execute('INSERT INTO tiles VALUES (?, ?, ?, ?)', [
+      14,
+      addressTile.$1,
+      (1 << 14) - 1 - addressTile.$2,
+      _makeAddressTile(),
+    ]);
     database.close();
 
     try {
@@ -40,8 +46,7 @@ void main() {
         archivePath: archivePath,
         query: 'helsinki',
         maximumZoom: 14,
-        visibleBounds: LatLngBounds(const LatLng(59, 19), const LatLng(71, 32)),
-        visibleZoom: 10,
+        visibleBounds: LatLngBounds(const LatLng(55, 15), const LatLng(65, 35)),
       );
       expect(broadResults.map((result) => result.name), contains('Helsinki'));
 
@@ -49,12 +54,21 @@ void main() {
         archivePath: archivePath,
         query: '12 Main Street',
         maximumZoom: 14,
-        visibleBounds: LatLngBounds(const LatLng(59, 19), const LatLng(71, 32)),
-        visibleZoom: 14,
+        visibleBounds: LatLngBounds(const LatLng(55, 15), const LatLng(65, 35)),
       );
       expect(addressResults, hasLength(1));
       expect(addressResults.single.name, 'Main Street 12');
-      expect(addressResults.single.detail, 'housenumber');
+      expect(addressResults.single.detail, 'House number · Main Street 12');
+
+      final separatedAddressResults = await searchOfflineMap(
+        archivePath: archivePath,
+        query: 'Verkkotie 3',
+        maximumZoom: 14,
+        visibleBounds: LatLngBounds(const LatLng(55, 15), const LatLng(65, 35)),
+      );
+      expect(separatedAddressResults, hasLength(1));
+      expect(separatedAddressResults.single.name, 'Verkkotie 3');
+      expect(separatedAddressResults.single.detail, 'Address');
     } finally {
       await directory.delete(recursive: true);
     }
@@ -73,7 +87,17 @@ void main() {
   return (x, y);
 }
 
-Uint8List _makeTile(Map<String, String> properties) {
+Uint8List _makeTile(
+  Map<String, String> properties, {
+  String layerName = 'housenumber',
+}) => Uint8List.fromList(_fieldBytes(3, _makeLayer(layerName, properties)));
+
+Uint8List _makeAddressTile() => Uint8List.fromList([
+  ..._fieldBytes(3, _makeLayer('housenumber', {'housenumber': '3'})),
+  ..._fieldBytes(3, _makeLayer('transportation_name', {'name': 'Verkkotie'})),
+]);
+
+List<int> _makeLayer(String layerName, Map<String, String> properties) {
   final keys = properties.keys.toList();
   final values = properties.values.toList();
   final tags = <int>[];
@@ -86,14 +110,14 @@ Uint8List _makeTile(Map<String, String> properties) {
     ..._fieldBytes(4, _packed([9, 4096, 4096])),
   ];
   final layer = <int>[
-    ..._fieldBytes(1, 'housenumber'.codeUnits),
+    ..._fieldBytes(1, layerName.codeUnits),
     ..._fieldBytes(2, feature),
     for (final key in keys) ..._fieldBytes(3, key.codeUnits),
     for (final value in values)
       ..._fieldBytes(4, _fieldBytes(1, value.codeUnits)),
     ..._fieldVarint(5, 4096),
   ];
-  return Uint8List.fromList(_fieldBytes(3, layer));
+  return layer;
 }
 
 List<int> _packed(List<int> values) {

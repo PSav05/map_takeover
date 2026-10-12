@@ -52,6 +52,30 @@ void main() {
     expect(find.text('Open a map to choose overlays'), findsOneWidget);
   });
 
+  testWidgets('drawer filter is available without labels-only controls', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const FinlandMapApp());
+
+    await tester.dragFrom(const Offset(5, 300), const Offset(400, 0));
+    await tester.pump(const Duration(milliseconds: 500));
+
+    final drawerScroll = find.descendant(
+      of: find.byType(Drawer),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      find.text('FILTER'),
+      200,
+      scrollable: drawerScroll.first,
+    );
+
+    expect(find.text('Open a vector MBTiles map'), findsOneWidget);
+    expect(find.text('Labels only'), findsNothing);
+    expect(find.byKey(const Key('labels_only_toggle')), findsNothing);
+    expect(find.byKey(const Key('drawer_labels_only_toggle')), findsNothing);
+  });
+
   testWidgets('credits are available from a separate screen', (tester) async {
     await tester.pumpWidget(const FinlandMapApp());
 
@@ -105,7 +129,24 @@ void main() {
 
     expect(
       style.referencedSourceLayers['openmaptiles'],
-      containsAll(['landcover', 'landuse', 'water', 'transportation', 'place']),
+      containsAll([
+        'aerodrome_label',
+        'aeroway',
+        'boundary',
+        'building',
+        'housenumber',
+        'landcover',
+        'landuse',
+        'mountain_peak',
+        'park',
+        'place',
+        'poi',
+        'transportation',
+        'transportation_name',
+        'water',
+        'water_name',
+        'waterway',
+      ]),
     );
   });
 
@@ -119,7 +160,24 @@ void main() {
 
     expect(
       style.referencedSourceLayers['openmaptiles'],
-      containsAll(['landcover', 'landuse', 'water', 'transportation', 'place']),
+      containsAll([
+        'aerodrome_label',
+        'aeroway',
+        'boundary',
+        'building',
+        'housenumber',
+        'landcover',
+        'landuse',
+        'mountain_peak',
+        'park',
+        'place',
+        'poi',
+        'transportation',
+        'transportation_name',
+        'water',
+        'water_name',
+        'waterway',
+      ]),
     );
   });
 }

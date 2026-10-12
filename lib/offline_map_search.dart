@@ -25,18 +25,9 @@ Future<List<OfflineSearchResult>> searchOfflineMap({
   required String query,
   required int maximumZoom,
   required LatLngBounds visibleBounds,
-  required int visibleZoom,
-  bool essentialOnly = false,
 }) {
   return Isolate.run(
-    () => _searchOfflineMap(
-      archivePath,
-      query,
-      maximumZoom,
-      visibleBounds,
-      visibleZoom,
-      essentialOnly,
-    ),
+    () => _searchOfflineMap(archivePath, query, maximumZoom, visibleBounds),
   );
 }
 
@@ -45,95 +36,152 @@ List<OfflineSearchResult> _searchOfflineMap(
   String query,
   int maximumZoom,
   LatLngBounds bounds,
-  int visibleZoom,
-  bool essentialOnly,
 ) {
   final normalizedQuery = query.trim().toLowerCase();
   if (normalizedQuery.isEmpty) return const [];
   final queryTokens = normalizedQuery.split(RegExp(r'\s+'));
+  final addressNumber = _addressNumber(queryTokens);
+  final streetTokens = addressNumber == null
+      ? const <String>[]
+      : queryTokens.where((token) => token != addressNumber).toList();
 
   final database = sqlite3.open(archivePath, mode: OpenMode.readOnly);
   try {
-    final detailZoom = visibleZoom >= 11
-        ? math.min(visibleZoom, maximumZoom)
-        : -1;
+    final detailZoom = maximumZoom >= 11 ? maximumZoom : -1;
     final tileRange = detailZoom < 0
         ? null
         : _tileRangeForBounds(bounds, detailZoom);
-    final rows = database.select(
+    final statement = database.prepare(
       'SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles '
       'WHERE zoom_level <= 10 OR '
       '(zoom_level = ? AND tile_column BETWEEN ? AND ? '
       'AND tile_row BETWEEN ? AND ?)',
-      [
-        detailZoom,
-        tileRange?.$1 ?? 0,
-        tileRange?.$2 ?? -1,
-        tileRange?.$3 ?? 0,
-        tileRange?.$4 ?? -1,
-      ],
     );
 
     final results = <OfflineSearchResult>[];
     final seen = <String>{};
-    for (final row in rows) {
-      final raw = row['tile_data'];
-      if (raw is! Uint8List) continue;
-      final tileBytes = _maybeGunzip(raw);
-      final zoom = row['zoom_level'] as int;
-      final x = row['tile_column'] as int;
-      final tmsY = row['tile_row'] as int;
-      final y = (1 << zoom) - 1 - tmsY;
-      final tile = _decodeTile(tileBytes);
-      for (final feature in tile) {
-        if (essentialOnly && !_isEssentialMvtFeature(feature)) continue;
-        final textValues = feature.properties.entries
-            .where((entry) => entry.value is String)
-            .map((entry) => MapEntry(entry.key, (entry.value as String).trim()))
-            .where((entry) => entry.value.isNotEmpty)
-            .toList();
-        if (textValues.isEmpty) continue;
+    final rows = statement.selectCursor([
+      detailZoom,
+      tileRange?.$1 ?? 0,
+      tileRange?.$2 ?? -1,
+      tileRange?.$3 ?? 0,
+      tileRange?.$4 ?? -1,
+    ]);
+    try {
+      while (rows.moveNext()) {
+        final row = rows.current;
+        final raw = row['tile_data'];
+        if (raw is! Uint8List) continue;
+        final tileBytes = _maybeGunzip(raw);
+        final zoom = row['zoom_level'] as int;
+        final x = row['tile_column'] as int;
+        final tmsY = row['tile_row'] as int;
+        final y = (1 << zoom) - 1 - tmsY;
+        final tile = _decodeTile(tileBytes);
+        for (final feature in tile) {
+          final textValues = feature.properties.entries
+              .where((entry) => entry.value is String)
+              .map(
+                (entry) => MapEntry(entry.key, (entry.value as String).trim()),
+              )
+              .where((entry) => entry.value.isNotEmpty)
+              .toList();
+          if (textValues.isEmpty && addressNumber == null) continue;
 
-        final combined = textValues.map((entry) => entry.value).join(' ');
-        final normalizedValues = combined.toLowerCase();
-        if (!queryTokens.every(normalizedValues.contains)) continue;
+          final combined = textValues.map((entry) => entry.value).join(' ');
+          final normalizedValues = combined.toLowerCase();
+          final directMatch = queryTokens.every(normalizedValues.contains);
 
-        final houseNumber = _property(feature.properties, const [
-          'housenumber',
-          'house_number',
-          'addr:housenumber',
-        ]);
-        final street = _property(feature.properties, const [
-          'street',
-          'addr:street',
-        ]);
-        final name =
-            _property(feature.properties, const [
-              'name',
-              'name:en',
-              'name:fi',
-              'name:sv',
-            ]) ??
-            (houseNumber == null
-                ? _property(feature.properties, const ['ref']) ??
-                      textValues.first.value
-                : [street, houseNumber].whereType<String>().join(' '));
-        if (name.isEmpty) continue;
+          final houseNumber = _property(feature.properties, const [
+            'housenumber',
+            'house_number',
+            'addr:housenumber',
+          ]);
+          final street = _property(feature.properties, const [
+            'street',
+            'addr:street',
+          ]);
+          final name =
+              _property(feature.properties, const [
+                'name',
+                'name:en',
+                'name:fi',
+                'name:sv',
+              ]) ??
+              (houseNumber == null
+                  ? _property(feature.properties, const ['ref']) ??
+                        textValues.first.value
+                  : [street, houseNumber].whereType<String>().join(' '));
+          if (name.isEmpty) continue;
 
-        final latitude = _tileYToLatitude(y + feature.y / feature.extent, zoom);
-        final longitude =
-            ((x + feature.x / feature.extent) / (1 << zoom)) * 360 - 180;
-        final location = LatLng(latitude, longitude);
-        final detail = feature.layer.replaceAll('_', ' ');
-        final key =
-            '${name.toLowerCase()}|${latitude.toStringAsFixed(3)}|'
-            '${longitude.toStringAsFixed(3)}';
-        if (!seen.add(key)) continue;
+          if (directMatch) {
+            _addResult(
+              results: results,
+              seen: seen,
+              name: name,
+              detail: feature.layer == 'housenumber'
+                  ? 'House number · $name'
+                  : feature.layer.replaceAll('_', ' '),
+              location: _featureLocation(feature, x, y, zoom),
+            );
+          }
+          if (addressNumber == null ||
+              feature.layer != 'housenumber' ||
+              houseNumber?.toLowerCase() != addressNumber) {
+            continue;
+          }
 
-        results.add(
-          OfflineSearchResult(name: name, detail: detail, location: location),
-        );
+          final houseLocation = _featureLocation(feature, x, y, zoom);
+          final nearbyStreet =
+              tile
+                  .where(
+                    (candidate) => candidate.layer == 'transportation_name',
+                  )
+                  .map(
+                    (candidate) => (
+                      feature: candidate,
+                      name: _property(candidate.properties, const [
+                        'name',
+                        'name:fi',
+                        'name:en',
+                        'name:sv',
+                        'name_en',
+                        'name_sv',
+                        'name_int',
+                        'name:latin',
+                      ]),
+                    ),
+                  )
+                  .where((candidate) {
+                    final candidateName = candidate.name?.toLowerCase();
+                    if (candidateName == null ||
+                        !streetTokens.every(candidateName.contains)) {
+                      return false;
+                    }
+                    return _tileFeatureDistance(feature, candidate.feature) <=
+                        0.08;
+                  })
+                  .toList()
+                ..sort(
+                  (a, b) => _tileFeatureDistance(
+                    feature,
+                    a.feature,
+                  ).compareTo(_tileFeatureDistance(feature, b.feature)),
+                );
+          if (nearbyStreet.isNotEmpty) {
+            final streetName = nearbyStreet.first.name!;
+            _addResult(
+              results: results,
+              seen: seen,
+              name: '$streetName $houseNumber',
+              detail: 'Address',
+              location: houseLocation,
+            );
+          }
+        }
       }
+    } finally {
+      statement.close();
     }
     results.sort((a, b) {
       final aName = a.name.toLowerCase();
@@ -156,33 +204,39 @@ List<OfflineSearchResult> _searchOfflineMap(
   }
 }
 
-bool _isEssentialMvtFeature(_SearchFeature feature) {
-  final layerName = feature.layer.toLowerCase();
-  if (layerName == 'place' ||
-      layerName == 'transportation_name' ||
-      layerName == 'housenumber') {
-    return true;
+String? _addressNumber(List<String> queryTokens) {
+  for (final token in queryTokens) {
+    if (RegExp(r'^\d+[a-z]?$').hasMatch(token)) return token;
   }
-  if (layerName == 'poi') {
-    final kind =
-        '${feature.properties['class'] ?? ''} '
-                '${feature.properties['subclass'] ?? ''}'
-            .toLowerCase();
-    return const [
-      'monument',
-      'memorial',
-      'attraction',
-      'museum',
-      'viewpoint',
-      'castle',
-      'ruins',
-      'archaeological',
-      'artwork',
-      'statue',
-      'wayside',
-    ].any(kind.contains);
-  }
-  return false;
+  return null;
+}
+
+LatLng _featureLocation(_SearchFeature feature, int x, int y, int zoom) =>
+    LatLng(
+      _tileYToLatitude(y + feature.y / feature.extent, zoom),
+      ((x + feature.x / feature.extent) / (1 << zoom)) * 360 - 180,
+    );
+
+double _tileFeatureDistance(_SearchFeature first, _SearchFeature second) =>
+    math.sqrt(
+      math.pow(first.x / first.extent - second.x / second.extent, 2) +
+          math.pow(first.y / first.extent - second.y / second.extent, 2),
+    );
+
+void _addResult({
+  required List<OfflineSearchResult> results,
+  required Set<String> seen,
+  required String name,
+  required String detail,
+  required LatLng location,
+}) {
+  final key =
+      '${name.toLowerCase()}|${location.latitude.toStringAsFixed(3)}|'
+      '${location.longitude.toStringAsFixed(3)}';
+  if (!seen.add(key)) return;
+  results.add(
+    OfflineSearchResult(name: name, detail: detail, location: location),
+  );
 }
 
 String? _property(Map<String, Object?> properties, List<String> names) {
@@ -333,7 +387,12 @@ _SearchFeature? _decodeFeature(
     }
   }
   if (!properties.keys.any(
-    (key) => key == 'name' || key.startsWith('name:') || key == 'housenumber',
+    (key) =>
+        key == 'name' ||
+        key.startsWith('name:') ||
+        key == 'housenumber' ||
+        key == 'house_number' ||
+        key == 'addr:housenumber',
   )) {
     return null;
   }
